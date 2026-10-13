@@ -1,0 +1,147 @@
+import React, { useEffect, useRef, useState } from 'react';
+import Wawa from '../components/Wawa';
+import { Icon, Dialog, Header } from '../components/ui';
+import { uploadReceipt, fileKind } from '../lib/api';
+import { fill, FOLDERS } from '../lib/format';
+
+let seq = 0;
+const STEP = { queued: 0, uploading: 1, reading: 2 };
+
+export default function Upload({ app }) {
+  const { t, settings, categories } = app;
+  const catNames = categories.map((c) => c.name);
+  const limitMb = Number(settings.upload_limit_mb || 20);
+  const [folder, setFolder] = useState(null);
+  const [staged, setStaged] = useState([]);
+  const [capture, setCapture] = useState(null);
+  const [jobs, setJobs] = useState([]);
+  const [askFolder, setAskFolder] = useState(false);
+  const [, tick] = useState(0);
+  const batchStart = useRef(0);
+  const camRef = useRef(null);
+  const fileRef = useRef(null);
+  const active = jobs.filter((j) => !j.done);
+
+  useEffect(() => { if (!active.length) return; const i = setInterval(() => tick((x) => x + 1), 1000); return () => clearInterval(i); }, [active.length]);
+
+  const toStaged = (file) => ({ key: ++seq, file, name: file.name || 'Camera.jpg', ext: (fileKind(file)?.ext || file.name.split('.').pop() || '').toUpperCase(), size: (file.size / 1048576).toFixed(1) + ' MB', img: file.type.startsWith('image/') ? URL.createObjectURL(file) : null, rot: null });
+  const onFiles = (e) => { const list = Array.from(e.target.files || []).map(toStaged); setStaged((s) => [...s, ...list]); e.target.value = ''; };
+  const onCamera = (e) => { const f = e.target.files?.[0]; if (f) setCapture(toStaged(f)); e.target.value = ''; };
+  const upd = (key, patch) => setJobs((js) => js.map((j) => (j.key === key ? { ...j, ...patch } : j)));
+
+  async function run(dest) {
+    setAskFolder(false);
+    const items = staged; setStaged([]);
+    const newJobs = items.map((s) => ({ key: s.key, name: s.name, ext: s.ext, stage: 'queued', done: false }));
+    if (!active.length) batchStart.current = Date.now();
+    setJobs((js) => [...newJobs, ...js]);
+    for (const s of items) {
+      try {
+        const res = await uploadReceipt(s.file, dest, limitMb, catNames, { rotation: s.rot, onStage: (stage, rec) => upd(s.key, { stage, recId: rec?.id }), onProgress: (p) => upd(s.key, { prog: p }) });
+        upd(s.key, { done: true, stage: res.outcome, reason: res.reason, recId: res.record?.id, dupId: res.existing?.id, dupNo: res.existing?.receipt_no, error: res.error });
+        if (res.outcome === 'review' && res.reason === 'confirm') app.notify(t.stages.review, 'happy');
+      } catch (e) {
+        upd(s.key, { done: true, stage: 'failed', error: e.message || String(e) });
+      }
+      if (s.img) URL.revokeObjectURL(s.img);
+      app.refresh();
+    }
+  }
+  const submit = () => (folder ? run(folder) : setAskFolder(true));
+
+  const fails = jobs.filter((j) => j.done && ['failed', 'bad', 'big', 'nokey'].includes(j.stage)).length;
+  const checks = jobs.filter((j) => j.stage === 'review' && j.reason && j.reason !== 'confirm').length;
+  const reads = jobs.filter((j) => j.stage === 'review').length;
+  let mood = 'neutral', msg = t.upIdle;
+  if (active.length) { mood = active.length >= 3 && Date.now() - batchStart.current > 2200 ? 'tired' : 'neutral'; msg = mood === 'tired' ? t.upTired : fill(t.upBusy, { n: active.length }); }
+  else if (staged.length && !folder) { mood = 'confused'; msg = t.upNoFolder; }
+  else if (staged.length) msg = t.upReady;
+  else if (jobs.length) { if (fails) { mood = 'stressed'; msg = fill(t.upFail, { n: fails }); } else if (checks) { mood = 'confused'; msg = fill(t.upCheck, { n: checks }); } else { mood = 'happy'; msg = fill(t.upDone, { n: reads }); } }
+  else if (!folder) { mood = 'confused'; msg = t.upNoFolder; }
+  const tone = mood === 'confused' ? ' yellow' : mood === 'stressed' ? ' rose' : '';
+
+  return (
+    <>
+      <input ref={camRef} type="file" accept="image/*" capture="environment" style={{ display: 'none' }} onChange={onCamera} />
+      <input ref={fileRef} type="file" multiple accept=".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf" style={{ display: 'none' }} onChange={onFiles} />
+      <Header kicker={t.intake} title={t.uploadReceipt} />
+      <div className={'speech' + tone} style={{ borderBottomWidth: 1 }}><Wawa mood={mood} size={64} pulse={app.celebrate} /><p style={{ flex: 1 }}>{msg}</p></div>
+      <div className="pad" style={{ paddingBottom: 0 }}>
+        <p style={{ fontSize: 14, margin: '0 0 14px' }}>{t.uploadIntro}</p>
+        <div className="label" style={{ marginBottom: 6 }}>{t.step0}</div>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', border: '2px solid ' + (folder ? 'var(--rose)' : 'var(--color-divider)') }}>
+          {FOLDERS.map((f, i) => (
+            <button key={f} onClick={() => setFolder(folder === f ? null : f)} aria-pressed={folder === f}
+              style={{ border: 0, borderRight: i ? 0 : '2px solid var(--color-divider)', padding: 14, textAlign: 'left', cursor: 'pointer', background: folder === f ? 'var(--color-accent)' : 'transparent', color: 'var(--color-text)', minHeight: 64 }}>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}><Icon.folder /><span style={{ fontSize: 16, fontWeight: 800, letterSpacing: '.04em' }}>{f}</span></div>
+              <div style={{ fontSize: 11, opacity: 0.85, marginTop: 2 }}>{i ? t.folderSubF : t.folderSubA}</div>
+            </button>
+          ))}
+        </div>
+        {!folder && <div className="muted" style={{ marginTop: 6 }}>{t.folderHint}</div>}
+      </div>
+      <div className="pad">
+        <div className="label" style={{ marginBottom: 6 }}>{t.stepAdd}</div>
+        <button className="btn btn-primary btn-wide" onClick={() => camRef.current?.click()}><Icon.camera />{t.camera}</button>
+        <button className="btn btn-secondary btn-wide" style={{ marginTop: 8, padding: '14px 16px' }} onClick={() => fileRef.current?.click()}><Icon.file />{t.chooseFiles}</button>
+        <div className="muted" style={{ marginTop: 8 }}>{fill(t.fileRules, { mb: limitMb })}</div>
+      </div>
+      {staged.length > 0 && (
+        <>
+          <div style={{ borderTop: '2px solid var(--color-divider)', padding: '14px 20px 6px', display: 'flex', alignItems: 'baseline', gap: 8 }}><h6 style={{ margin: 0, flex: 1 }}>{fill(t.stagedTitle, { n: staged.length })}</h6><span className="chip">{folder || '—'}</span></div>
+          {staged.map((f) => (
+            <div key={f.key} style={{ display: 'flex', gap: 12, alignItems: 'center', padding: '10px 20px', borderTop: '1px solid var(--color-divider)' }}>
+              <div className="thumb" style={{ backgroundImage: f.img ? `url(${f.img})` : 'none', backgroundPosition: 'center', transform: `rotate(${f.rot || 0}deg)`, transition: 'transform .2s' }}>{f.img ? '' : f.ext}</div>
+              <div style={{ flex: 1, minWidth: 0 }}><div className="ell" style={{ fontSize: 13, fontWeight: 600 }}>{f.name}</div><div className="muted">{f.size} · {f.ext} · {f.rot === null ? t.rotAuto : f.rot + '°'}</div></div>
+              <button className="btn btn-ghost" style={{ fontSize: 13, color: 'var(--color-text)' }} onClick={() => setStaged((st) => st.map((x) => (x.key === f.key ? { ...x, rot: ((x.rot || 0) + 90) % 360 } : x)))}>↻ {t.rotate}</button>
+              <button className="btn btn-ghost" style={{ fontSize: 13, color: 'var(--color-text)' }} onClick={() => { if (f.img) URL.revokeObjectURL(f.img); setStaged((s) => s.filter((x) => x.key !== f.key)); }}>{t.remove}</button>
+            </div>
+          ))}
+          <div style={{ padding: '12px 20px 16px', borderTop: '1px solid var(--color-divider)' }}><button className="btn btn-primary btn-wide" onClick={submit}>{folder ? fill(t.submitTo, { f: folder }) : t.submitNoFolder}</button></div>
+        </>
+      )}
+      <div style={{ padding: '12px 20px', borderTop: '1px solid var(--color-divider)', borderBottom: '2px solid var(--color-divider)', fontSize: 13, display: 'grid', gridTemplateColumns: '20px 1fr', gap: '6px 8px' }}>
+        <b>✎</b><span>{t.step1}</span><b>↗</b><span>{t.step2}</span><b>!</b><span>{t.step3}</span>
+      </div>
+      {jobs.length > 0 && (
+        <>
+          <div style={{ padding: '16px 20px 8px', display: 'flex', alignItems: 'baseline' }}><h6 style={{ margin: 0, flex: 1 }}>{t.session}</h6><span className="muted">{fill(t.jobSummary, { d: jobs.length - active.length, n: jobs.length })}</span></div>
+          {jobs.map((j) => {
+            const err = ['failed', 'bad', 'big', 'nokey'].includes(j.stage);
+            const step = j.done ? 4 : STEP[j.stage] ?? 0;
+            const text = j.stage === 'dup' ? fill(t.stages.dup, { id: j.dupNo }) : j.stage === 'big' ? fill(t.stages.big, { mb: limitMb }) : j.stage === 'failed' ? fill(t.stages.failed, { e: j.error || '' }) : j.stage === 'reading' && j.prog ? (j.prog.phase === 'download' ? fill(t.stages.download, { p: j.prog.pct }) : j.prog.phase === 'orient' ? t.stages.orient : fill(t.stages.readPct, { p: j.prog.pct })) : (t.stages[j.stage] || '') + (j.stage === 'review' && j.reason && j.reason !== 'confirm' ? ' · ' + t.kinds[j.reason] : '');
+            return (
+              <div key={j.key} style={{ padding: '12px 20px', borderTop: '1px solid var(--color-divider)', display: 'flex', gap: 12 }}>
+                <div className="thumb" style={{ width: 34, height: 42 }}>{j.ext}</div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div className="ell" style={{ fontSize: 13, fontWeight: 600 }}>{j.name}</div>
+                  <div style={{ fontSize: 12, marginTop: 2, color: err ? 'var(--err)' : j.done ? 'var(--color-accent-700)' : 'var(--color-neutral-700)' }}>{text}</div>
+                  <div className="steps">{[0, 1, 2, 3].map((i) => <div key={i} style={{ background: err && j.done ? '#C9425F' : i < step ? (j.stage === 'review' && j.reason !== 'confirm' && i === 3 ? '#FFF0B3' : 'var(--rose)') : i === step && !j.done ? 'var(--color-accent)' : undefined }} />)}</div>
+                  {(j.recId && j.done) && <button className="btn btn-ghost" style={{ fontSize: 13, padding: '6px 0 0' }} onClick={() => app.open(j.recId)}>{t.checkSave} →</button>}
+                  {j.dupId && <button className="btn btn-ghost" style={{ fontSize: 13, padding: '6px 0 0' }} onClick={() => app.open(j.dupId)}>{t.openExisting} →</button>}
+                </div>
+              </div>
+            );
+          })}
+        </>
+      )}
+      {capture && (
+        <div className="viewer" style={{ color: '#f3f2f2' }}>
+          <div style={{ padding: '8px 20px', fontSize: 13, display: 'flex', gap: 8 }}><span style={{ flex: 1, fontWeight: 600 }}>{t.previewTitle}</span><span className="chip" style={{ borderColor: '#f3f2f2' }}>{folder || '—'}</span></div>
+          <div style={{ flex: 1, minHeight: 0, padding: '12px 20px' }}><img src={capture.img} alt="" /></div>
+          <div style={{ padding: '12px 20px calc(20px + env(safe-area-inset-bottom))', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            <button className="btn" style={{ color: '#f3f2f2', border: '1px solid #7d7979', padding: 14 }} onClick={() => { URL.revokeObjectURL(capture.img); setCapture(null); camRef.current?.click(); }}>{t.retake}</button>
+            <button className="btn btn-primary" style={{ padding: 14 }} onClick={() => { setStaged((s) => [...s, capture]); setCapture(null); }}>{t.usePhoto}</button>
+          </div>
+        </div>
+      )}
+      {askFolder && (
+        <Dialog title={t.askFolderTitle} body={fill(t.askFolderBody, { n: staged.length })} wawa={<Wawa mood="confused" size={56} />}
+          actions={<>
+            <button className="btn btn-secondary" onClick={() => setAskFolder(false)}>{t.cancel}</button>
+            {FOLDERS.map((f) => <button key={f} className="btn btn-primary" onClick={() => { setFolder(f); run(f); }}>{f}</button>)}
+          </>} />
+      )}
+    </>
+  );
+}
