@@ -1,0 +1,10 @@
+-- DO NOT RUN until the owner has approved the daily limit and turning AI on.
+-- Step 1: choose the daily limit (a whole number, 1 to 100000). Replace 50 only with the approved value.
+-- select public.wawa_set_setting('ai_daily_limit', '50'::jsonb);
+--
+-- Step 2 (after step 1): turn AI on. Run as a logged-in member (through the app), because the
+-- function checks the signed-in user. In the SQL Editor, use the app path or a member session.
+-- select public.wawa_set_setting('ai_enabled', 'true'::jsonb);
+--
+-- To turn AI OFF again at any time:
+-- select public.wawa_set_setting('ai_enabled', 'false'::jsonb);

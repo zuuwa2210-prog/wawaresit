@@ -16,12 +16,14 @@ export const Icon = {
 
 export const STATUS_STYLE = {
   uploaded: ['transparent', 'var(--color-accent-700)'], processing: ['transparent', 'var(--color-accent-700)'],
-  completed: ['var(--color-accent-100)', 'var(--color-accent-800)'], verified: ['#F7C6D9', '#39323A'],
-  review: ['#FFF0B3', '#39323A'], failed: ['#FDDDE4', '#8A2440'], duplicate: ['var(--color-neutral-200)', 'var(--color-neutral-800)'],
+  completed: ['var(--color-accent-100)', 'var(--color-accent-800)'], confirmed: ['#F7C6D9', '#39323A'], verified: ['#F7C6D9', '#39323A'],
+  review: ['#FFF0B3', '#39323A'], read_ok: ['#FCE7EF', '#39323A'], possible_dup: ['#FDDDE4', '#8A2440'], failed: ['#FDDDE4', '#8A2440'], duplicate: ['var(--color-neutral-200)', 'var(--color-neutral-800)'],
 };
-export function StatusTag({ status, t }) {
-  const [bg, fg] = STATUS_STYLE[status] || STATUS_STYLE.uploaded;
-  return <span className="tag" style={{ background: bg, color: fg, border: bg === 'transparent' ? '1px solid currentColor' : 0 }}>{t.st[status] || status}</span>;
+export const statusKey = (status, reason) => (status === 'review' ? (reason === 'confirm' ? 'read_ok' : reason === 'possible_dup' ? 'possible_dup' : 'review') : status);
+export function StatusTag({ status, reason, t }) {
+  const k = statusKey(status, reason);
+  const [bg, fg] = STATUS_STYLE[k] || STATUS_STYLE[status] || STATUS_STYLE.uploaded;
+  return <span className="tag" style={{ background: bg, color: fg, border: bg === 'transparent' ? '1px solid currentColor' : 0 }}>{t.st[k] || t.st[status] || status}</span>;
 }
 export const FolderChip = ({ folder }) => <span className="chip">{folder}</span>;
 

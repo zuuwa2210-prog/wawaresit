@@ -2,7 +2,7 @@ import * as XLSX from 'xlsx';
 import JSZip from 'jszip';
 import { supabase, BUCKET } from './supabase';
 import { fetchAll } from './api';
-import { COUNTED, FOLDERS } from './format';
+import { COUNTED, FOLDERS, CAT_CODE } from './format';
 
 export function downloadBlob(blob, name) {
   const a = document.createElement('a');
@@ -13,28 +13,41 @@ export function downloadBlob(blob, name) {
 }
 
 const n = (v) => (v === null || v === undefined || v === '' ? null : Number(v));
-const d = (iso) => (iso ? new Date(iso.slice(0, 10) + 'T00:00:00') : null);
+// Excel date serial from YYYY-MM-DD (no time zone shift)
+const d = (iso) => { if (!iso) return null; const [y, m, dd] = iso.slice(0, 10).split('-').map(Number); return (Date.UTC(y, m - 1, dd) - Date.UTC(1899, 11, 30)) / 86400000; };
+
+const STATUS_BM = { review: 'Perlu Semakan', verified: 'Disahkan', completed: 'Disahkan', failed: 'Gagal Dibaca', duplicate: 'Pendua', processing: 'Diproses', uploaded: 'Dimuat naik' };
+const statusBM = (r) => (r.status === 'review' ? (r.review_reason === 'confirm' ? 'Berjaya Dibaca (belum disahkan)' : r.review_reason === 'possible_dup' ? 'Pendua Berkemungkinan' : 'Perlu Semakan') : STATUS_BM[r.status] || r.status);
+const sortRows = (rows) => [...rows].sort((a, b) => String(a.receipt_date || '9999').localeCompare(String(b.receipt_date || '9999')) || String(a.receipt_no).localeCompare(String(b.receipt_no)));
 
 function registerRows(rows) {
-  return rows.map((r) => ({
-    'Receipt ID': r.receipt_no, Folder: r.folder, Date: d(r.receipt_date), Merchant: r.merchant || '',
-    'Receipt / invoice no.': r.invoice_no || '', Category: r.category || '', Description: r.description || '',
-    'Subtotal (MYR)': n(r.subtotal), 'Tax / SST (MYR)': n(r.tax), 'Discount (MYR)': n(r.discount), 'Total (MYR)': n(r.total),
-    Payment: r.payment_method || '', Project: r.project || '', Status: r.status, Notes: r.notes || '',
-    'Original file': r.file_name, 'Stored at': `${BUCKET}/${r.file_path}`, Uploaded: new Date(r.uploaded_at),
+  return sortRows(rows).map((r, i) => ({
+    Bil: i + 1, Tarikh: d(r.receipt_date), Folder: r.folder, 'Nama Vendor': r.merchant || '', 'No. Resit / Transaksi': r.invoice_no || '',
+    'Kod Akaun': r.category_code || CAT_CODE[r.category] || '', Kategori: r.category || 'Perlu Semakan', Penerangan: r.description || '', 'Kaedah Pembayaran': r.payment_method || '',
+    Subjumlah: n(r.subtotal), Cukai: n(r.tax), 'Jumlah (RM)': n(r.total), Nota: r.notes || '', 'Status Semakan': statusBM(r),
+    'ID Wawa': r.receipt_no, Sumber: r.source_name ? `${r.source_name} (hlm. ${r.source_pages})` : (r.file_name || ''),
   }));
 }
 
-function sheet(data, moneyCols, dateCols) {
+// e.g. "2026-10" for one month, "2026-01_2026-10" for a range, or today's date
+export function periodName(rows) {
+  const ds = rows.map((r) => r.receipt_date).filter(Boolean).sort();
+  if (!ds.length) return new Date().toISOString().slice(0, 10);
+  const a = ds[0].slice(0, 7), b = ds[ds.length - 1].slice(0, 7);
+  return a === b ? a : a + '_' + b;
+}
+
+function sheet(data, moneyCols, dateCols, widths = {}) {
   const ws = XLSX.utils.json_to_sheet(data, { cellDates: true });
+  if (data.length) ws['!autofilter'] = { ref: ws['!ref'] };
   const range = XLSX.utils.decode_range(ws['!ref'] || 'A1');
   const headers = data.length ? Object.keys(data[0]) : [];
   headers.forEach((h, c) => {
     const fmt = moneyCols.includes(h) ? '#,##0.00' : dateCols.includes(h) ? 'dd/mm/yyyy' : null;
     if (!fmt) return;
-    for (let r = 1; r <= range.e.r; r++) { const cell = ws[XLSX.utils.encode_cell({ r, c })]; if (cell) cell.z = fmt; }
+    for (let r = 1; r <= range.e.r; r++) { const cell = ws[XLSX.utils.encode_cell({ r, c })]; if (cell && cell.t === 'n') cell.z = fmt; }
   });
-  ws['!cols'] = headers.map((h) => ({ wch: Math.max(10, Math.min(40, h.length + 4)) }));
+  ws['!cols'] = headers.map((h) => ({ wch: widths[h] || Math.max(10, Math.min(40, h.length + 4)) }));
   return ws;
 }
 
@@ -50,26 +63,34 @@ export function monthlySummary(rows) {
 function categorySummary(rows) {
   const m = {};
   rows.filter((r) => COUNTED(r.status)).forEach((r) => {
-    const k = r.category || 'Uncategorized';
-    m[k] = m[k] || { Category: k, Receipts: 0, 'Total (MYR)': 0 };
+    const k = r.category || 'Perlu Semakan';
+    m[k] = m[k] || { 'Kod Akaun': r.category_code || CAT_CODE[k] || '', Category: k, Receipts: 0, 'Total (MYR)': 0 };
     m[k].Receipts++; m[k]['Total (MYR)'] += Number(r.total || 0);
   });
   return Object.values(m).sort((a, b) => b['Total (MYR)'] - a['Total (MYR)']);
 }
 
-const REG_MONEY = ['Subtotal (MYR)', 'Tax / SST (MYR)', 'Discount (MYR)', 'Total (MYR)'];
+const REG_MONEY = ['Subjumlah', 'Cukai', 'Jumlah (RM)'];
+const REG_W = { Bil: 6, Tarikh: 12, Folder: 10, 'Nama Vendor': 34, 'No. Resit / Transaksi': 22, 'Kod Akaun': 11, Kategori: 40, Penerangan: 40, 'Kaedah Pembayaran': 16, Subjumlah: 12, Cukai: 10, 'Jumlah (RM)': 13, Nota: 30, 'Status Semakan': 28, 'ID Wawa': 10, Sumber: 30 };
 
 export function exportRegister(rows, fmt, base = 'wawa-register') {
+  if (!rows.length) throw new Error('EMPTY');
   const data = registerRows(rows);
   if (fmt === 'csv') {
-    const csv = XLSX.utils.sheet_to_csv(sheet(data, [], ['Date']));
+    const csv = XLSX.utils.sheet_to_csv(sheet(data, [], ['Tarikh']));
     downloadBlob(new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' }), base + '.csv');
     return base + '.csv';
   }
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, sheet(data, REG_MONEY, ['Date', 'Uploaded']), 'Register');
-  XLSX.utils.book_append_sheet(wb, sheet(monthlySummary(rows), ['ANIS (MYR)', 'FIRDAUS (MYR)', 'Total (MYR)'], []), 'Monthly summary');
-  XLSX.utils.book_append_sheet(wb, sheet(categorySummary(rows), ['Total (MYR)'], []), 'By category');
+  const ws = sheet(data, REG_MONEY, ['Tarikh'], REG_W);
+  // total row under the data, as a real Excel formula over the confirmed rows' amounts
+  const last = data.length + 1, col = XLSX.utils.encode_col(Object.keys(data[0]).indexOf('Jumlah (RM)'));
+  XLSX.utils.sheet_add_aoa(ws, [['', '', '', 'JUMLAH (semua baris)']], { origin: 'A' + (last + 2) });
+  ws[col + (last + 2)] = { t: 'n', v: Math.round(rows.reduce((a, r) => a + Number(r.total || 0), 0) * 100) / 100, f: `SUBTOTAL(9,${col}2:${col}${last})`, z: '#,##0.00' };
+  ws['!ref'] = XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: last + 1, c: Object.keys(data[0]).length - 1 } });
+  XLSX.utils.book_append_sheet(wb, ws, 'Master Register');
+  XLSX.utils.book_append_sheet(wb, sheet(monthlySummary(rows), ['ANIS (MYR)', 'FIRDAUS (MYR)', 'Total (MYR)'], []), 'Ringkasan bulanan');
+  XLSX.utils.book_append_sheet(wb, sheet(categorySummary(rows), ['Total (MYR)'], [], { Category: 32 }), 'Mengikut kategori');
   XLSX.writeFile(wb, base + '.xlsx', { cellDates: true });
   return base + '.xlsx';
 }
@@ -88,24 +109,32 @@ export function exportMonthly(rows, fmt) {
   return base + '.xlsx';
 }
 
-// ---- Backup: one ZIP with all records + every original file ----
+// ---- Backup: one ZIP with all records (text), including Recently Deleted ones. ----
+// Files: only old records that still have a stored file (v1.x). Rev3 has no file storage, so these are listed, not restored.
 export async function createBackup(onProgress) {
   const receipts = await fetchAll('wawa_receipts');
+  const texts = await fetchAll('wawa_receipt_text', '*', 'created_at', true);
   const items = await fetchAll('wawa_line_items', '*', 'id', true);
   const categories = await fetchAll('wawa_categories', '*', 'sort', true);
   const activity = await fetchAll('wawa_activity', '*', 'created_at', true);
   const { data: settings } = await supabase.from('wawa_settings').select('*');
   const zip = new JSZip();
   const missing = [];
+  const withFile = receipts.filter((r) => r.file_path);
   let done = 0;
-  for (const r of receipts) {
+  for (const r of withFile) {
     const { data: blob } = await supabase.storage.from(BUCKET).download(r.file_path);
     if (blob) zip.file('files/' + r.file_path, blob); else missing.push(r.receipt_no);
-    onProgress?.(++done, receipts.length);
+    onProgress?.(++done, withFile.length);
   }
-  const manifest = { app: 'wawa-receipt-vault', version: 1, created_at: new Date().toISOString(), counts: { receipts: receipts.length, files: receipts.length - missing.length }, missing_files: missing };
+  const manifest = {
+    app: 'wawa-receipt-vault', version: 3, created_at: new Date().toISOString(),
+    counts: { receipts: receipts.length, deleted: receipts.filter((r) => r.deleted_at).length, ocr_texts: texts.length, files: withFile.length - missing.length },
+    missing_files: missing,
+  };
   zip.file('manifest.json', JSON.stringify(manifest, null, 2));
   zip.file('data/receipts.json', JSON.stringify(receipts));
+  zip.file('data/receipt_text.json', JSON.stringify(texts));
   zip.file('data/line_items.json', JSON.stringify(items));
   zip.file('data/categories.json', JSON.stringify(categories));
   zip.file('data/activity.json', JSON.stringify(activity));
@@ -116,61 +145,21 @@ export async function createBackup(onProgress) {
   return { name, ...manifest.counts, missing };
 }
 
+// Reads and checks a backup file. Nothing is written here. Versions 1 to 3 are accepted.
 export async function readBackup(file) {
   let zip;
   try { zip = await JSZip.loadAsync(file); } catch (e) { throw new Error('INVALID'); }
   const read = async (p) => { const f = zip.file(p); if (!f) throw new Error('INVALID'); return JSON.parse(await f.async('string')); };
   const manifest = await read('manifest.json');
-  if (manifest.app !== 'wawa-receipt-vault' || manifest.version !== 1) throw new Error('INVALID');
+  if (manifest.app !== 'wawa-receipt-vault' || ![1, 2, 3].includes(manifest.version)) throw new Error('INVALID');
   const data = {
-    receipts: await read('data/receipts.json'), line_items: await read('data/line_items.json'),
-    categories: await read('data/categories.json'), activity: await read('data/activity.json'), settings: await read('data/settings.json'),
+    receipts: await read('data/receipts.json'),
+    receipt_text: zip.file('data/receipt_text.json') ? await read('data/receipt_text.json') : [],   // not in v1/v2 backups
+    line_items: await read('data/line_items.json'), categories: await read('data/categories.json'),
+    activity: await read('data/activity.json'), settings: await read('data/settings.json'),
   };
-  if (!Array.isArray(data.receipts) || data.receipts.some((r) => !r.id || !FOLDERS.includes(r.folder) || !r.file_path || !r.file_hash)) throw new Error('INVALID');
-  const files = data.receipts.filter((r) => zip.file('files/' + r.file_path)).length;
+  if (!Array.isArray(data.receipts) || data.receipts.some((r) => !r.id || !r.receipt_no || !FOLDERS.includes(r.folder))) throw new Error('INVALID');
+  if (new Set(data.receipts.map((r) => r.id)).size !== data.receipts.length) throw new Error('INVALID');
+  const files = data.receipts.filter((r) => r.file_path && zip.file('files/' + r.file_path)).length;
   return { zip, manifest, data, files };
-}
-
-const RECEIPT_COLS = ['id', 'receipt_no', 'folder', 'status', 'review_reason', 'receipt_date', 'merchant', 'invoice_no', 'category', 'description', 'subtotal', 'tax', 'discount', 'total', 'currency', 'payment_method', 'project', 'notes', 'confidence', 'field_sources', 'original_values', 'printed_values', 'handwritten_values', 'conflicts', 'has_handwriting', 'extraction', 'file_path', 'file_name', 'file_hash', 'file_mime', 'file_size', 'error_message', 'uploaded_at', 'created_at'];
-
-export async function restoreBackup(b, onProgress) {
-  const { zip, data } = b;
-  let done = 0, files = 0;
-  const total = data.receipts.length;
-  for (const r of data.receipts) {
-    const f = zip.file('files/' + r.file_path);
-    if (f) {
-      const blob = await f.async('blob');
-      const { error } = await supabase.storage.from(BUCKET).upload(r.file_path, blob, { contentType: r.file_mime || undefined, upsert: true });
-      if (error) throw error;
-      files++;
-    }
-    onProgress?.(++done, total);
-  }
-  if (data.categories.length) {
-    const { error } = await supabase.from('wawa_categories').upsert(data.categories.map((c) => ({ name: c.name, note: c.note || '', sort: c.sort || 0 })), { onConflict: 'name' });
-    if (error) throw error;
-  }
-  const rows = data.receipts.map((r) => Object.fromEntries(RECEIPT_COLS.filter((k) => k in r).map((k) => [k, r[k]])));
-  for (let i = 0; i < rows.length; i += 200) {
-    const { error } = await supabase.from('wawa_receipts').upsert(rows.slice(i, i + 200), { onConflict: 'id' });
-    if (error) throw error;
-  }
-  // duplicate_of second pass (self references)
-  for (const r of data.receipts.filter((x) => x.duplicate_of)) {
-    await supabase.from('wawa_receipts').update({ duplicate_of: r.duplicate_of }).eq('id', r.id);
-  }
-  const ids = data.receipts.map((r) => r.id);
-  for (let i = 0; i < ids.length; i += 200) {
-    const chunk = ids.slice(i, i + 200);
-    await supabase.from('wawa_line_items').delete().in('receipt_id', chunk);
-    await supabase.from('wawa_activity').delete().in('receipt_id', chunk);
-  }
-  const li = data.line_items.filter((x) => ids.includes(x.receipt_id)).map(({ id, ...x }) => x);
-  for (let i = 0; i < li.length; i += 500) { const { error } = await supabase.from('wawa_line_items').insert(li.slice(i, i + 500)); if (error) throw error; }
-  const act = data.activity.filter((x) => ids.includes(x.receipt_id)).map(({ id, ...x }) => x);
-  for (let i = 0; i < act.length; i += 500) { const { error } = await supabase.from('wawa_activity').insert(act.slice(i, i + 500)); if (error) throw error; }
-  if (data.settings.length) await supabase.from('wawa_settings').upsert(data.settings.map(({ key, value }) => ({ key, value })));
-  await supabase.rpc('wawa_sync_receipt_seq');
-  return { receipts: rows.length, files };
 }

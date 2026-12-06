@@ -1,7 +1,7 @@
 {
   "name": "wawa-receipt-vault",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite --host",
@@ -20,5 +20,8 @@
   "devDependencies": {
     "@vitejs/plugin-react": "^4.3.1",
     "vite": "^5.4.8"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

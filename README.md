@@ -1,173 +1,87 @@
-# Wawa Receipt Vault — aplikasi sebenar (PWA + Supabase + OCR percuma)
+# Wawa Receipt Vault v2.0 (Mireld AI Edition)
 
-Aplikasi ini dibina berdasarkan prototaip Wawa Receipt Vault v3 dan mengekalkan rekaan yang sama: pastel pink/putih/kuning, Wawa chibi dengan 5 ekspresi beranimasi, folder ANIS/FIRDAUS, Master Receipt Register, Needs Review, Laporan, Sandaran & Eksport, Tetapan dan EN/BM.
+One project, one deploy to Netlify. It connects to the Supabase project **wawaresit** and uses the Edge Function **wawa-ai-extract** for Mireld suggestions.
 
-**Status jujur:** semua kod telah ditulis dan sintaks setiap fail telah disemak. Ia **belum** dipasang, dibina atau diuji dengan projek Supabase dan kunci API anda. Ikut langkah di bawah, kemudian jalankan senarai ujian di Bahagian 8.
+## What is in this folder
 
----
+| Path | What it is |
+|---|---|
+| `src/`, `public/`, `index.html`, `vite.config.js`, `package.json`, `netlify.toml` | The web app (PWA). Netlify builds this. |
+| `supabase/migrations/0001_wawa_v2_initial_rev3.sql` | Revision 3 schema. **Already applied to wawaresit. Do not run it again.** |
+| `supabase/functions/wawa-ai-extract/index.ts` | The Edge Function, one file. **Already deployed on wawaresit.** Kept here for reference and redeploys. |
+| `supabase/ops/` | Check and maintenance scripts. `00`, `02`, `04`, `06` are read-only. `03` turns AI on. `05` changes function privileges. Run only with approval. |
+| `supabase/archive-v1/` | Old v1 migrations. Not used. Do not run. |
+| `tests/` | Tests. Not used by Netlify. |
 
-## 1. Apa yang ada dalam projek
+Not included on purpose: the destructive reset script from v1, the Mireld test scripts, and any real API key. The Mireld key lives only in Supabase.
 
-| Bahagian | Fail |
-| --- | --- |
-| Frontend PWA (React + Vite) | `src/`, `index.html`, `public/` |
-| Skrin | `src/screens/` — Home, Upload, Register, Review, Detail, More (Kategori, Laporan, Sandaran, Tetapan), Login |
-| Akses data Supabase | `src/lib/api.js` |
-| Eksport XLSX/CSV, sandaran & pemulihan ZIP | `src/lib/exporter.js` |
-| Skema database + RLS + Storage | `supabase/migrations/0001_wawa_receipt_vault.sql` |
-| OCR percuma (pelayar) | `src/lib/ocr.js`, `src/lib/parse.js` |
-| Ikon PWA (Wawa pegang resit) | `public/icons/` — 192, 512, 512 maskable, apple-touch 180 |
-| Gambar Wawa | `public/wawa/` |
-| Contoh ujian | `test-fixtures/caltex-with-handwritten-notes.jpg` |
+## Environment variables for Netlify
 
-Semua jadual diberi awalan `wawa_` supaya tidak bertembung dengan sistem lain (contohnya ZUUWA Subcon) dalam projek Supabase yang sama.
+Set these in **Netlify > Site configuration > Environment variables** before the first build.
 
-## 2. Keperluan
-
-- Node.js 20 LTS — https://nodejs.org
-- Projek Supabase Wawa (yang anda sudah ada)
-- (Untuk terbitkan) akaun GitHub dan Netlify
-
-## 3. Sediakan Supabase (sekali sahaja)
-
-1. Supabase Dashboard → **SQL Editor** → New query → tampal seluruh isi `supabase/migrations/0001_wawa_receipt_vault.sql` → **Run**.
-   - Fail ini selamat dijalankan semula. Ia mencipta jadual `wawa_*` hanya jika belum wujud dan tidak menyentuh jadual lain.
-   - Ia mencipta bucket peribadi `wawa-receipts` dengan polisi: hanya ahli Wawa boleh baca/tulis, dan folder teratas hanya `ANIS` atau `FIRDAUS`.
-2. **Authentication → Users → Add user**: cipta akaun log masuk (contoh: Anis dan Firdaus, atau satu akaun bersama). Tandakan "Auto confirm".
-3. Kembali ke SQL Editor dan daftarkan akaun itu sebagai ahli (tukar e-mel):
-   ```sql
-   insert into public.wawa_members (user_id, display_name)
-   select id, 'Anis' from auth.users where email = 'anis@contoh.com'
-   on conflict do nothing;
-   ```
-4. Disyorkan: **Authentication → Sign In / Providers → Email** → matikan "Allow new users to sign up".
-
-## 4. Bacaan resit — PERCUMA (tiada API berbayar)
-
-Resit dibaca dengan **Tesseract.js** (OCR sumber terbuka) terus dalam pelayar laptop atau iPhone anda. PDF dibaca dengan **pdf.js**: teks diambil terus jika PDF mengandungi teks, dan jika ia imej imbasan (CamScanner), halaman pertama di-OCR.
-
-- **Tiada** Anthropic API, tiada kunci API dan tiada Edge Function. Jika anda sudah deploy `extract-receipt` sebelum ini, padamkannya: Supabase → Edge Functions → extract-receipt → Delete. Secret `ANTHROPIC_API_KEY` juga boleh dipadam.
-- Kali pertama, pelayar memuat turun data bahasa OCR (Inggeris + Melayu, kira-kira 15 MB) daripada CDN awam jsDelivr. Selepas itu ia disimpan dalam cache.
-- Wawa cuba mencari arah gambar yang betul secara automatik. Jika salah, tekan **↻ Putar** sebelum hantar, atau **Baca semula, putar 90°** pada skrin rekod.
-- Medan yang dicari dengan peraturan teks: tarikh, nama kedai, no. resit/invois/transaksi, jumlah, subjumlah, cukai, diskaun, kaedah bayaran, keterangan dan kategori (berdasarkan kata kunci).
-- Nilai yang dibaca dengan keyakinan OCR di bawah 85% ditanda **"Tidak pasti"**. Jika sesuatu nilai tidak dijumpai, medan dibiarkan kosong; Wawa tidak mereka-reka nilai.
-- Setiap resit masuk ke **Perlu Semakan** dan hanya dikira dalam jumlah selepas anda tekan **Sahkan dan simpan**.
-
-### Catatan tulisan tangan
-OCR percuma **tidak boleh** membaca tulisan tangan dengan tepat. Di skrin rekod, tekan **✎ Tambah catatan tangan** dan taip apa yang anda tulis pada kertas (tarikh, kedai, tujuan, jumlah, no. transaksi).
-- Jika resit tidak menunjukkan nilai itu, catatan anda dicadangkan dan ditanda **"Catatan tangan (ditaip anda)"**.
-- Jika tarikh, jumlah, no. transaksi atau kedai **berbeza** daripada resit, medan itu disorot dan anda mesti pilih *Bercetak*, *Tulisan tangan* atau *Masukkan sendiri* sebelum boleh menyimpan.
-- Gambar asal tidak pernah diubah.
-
-### Hasil ujian sebenar (dijalankan di persekitaran pembangunan saya, bukan di iPhone)
-Gambar: `test-fixtures/caltex-with-handwritten-notes.jpg`. Enjin: Tesseract.js 5, Inggeris + Melayu, logik pengesanan arah yang sama dengan aplikasi.
-
-| Medan | Hasil OCR + penghurai | Nilai sebenar pada resit | Status dalam aplikasi |
-|---|---|---|---|
-| Arah gambar | dikesan 270° (betul) | — | ✅ |
-| Keyakinan OCR | 56% | — | rendah |
-| Kategori | Petrol and Diesel (kata kunci CALTEX/RON95) | betul | ✅ |
-| Jumlah | **RM 50.01** | **RM 50.00** | ⚠️ ditanda **Tidak pasti**; OCR tersalah baca digit terakhir |
-| No. transaksi | 0200114986 | perlu disahkan dengan resit | ⚠️ ditanda Tidak pasti |
-| Kedai | "CALTEX — AYA BUKIT GANTANG Mukajaya bakit" | Muliajaya Bukit Gantang Service Station | ⚠️ ditanda Tidak pasti; perlu dibetulkan |
-| Tarikh | tidak dijumpai | 06/01/26 | ❌ kosong; perlu diisi |
-| Keterangan | RON95 | 95 Techron | dicadang, boleh disunting |
-| Bayaran | tidak dijumpai | Cash | ❌ kosong |
-| Tulisan tangan | tidak dapat dibaca dengan betul | — | taip secara manual |
-
-**Kesimpulan:** untuk resit termal yang pudar seperti ini, OCR percuma hanya membantu sebahagian. Wawa menandakan sebab "Jumlah kabur", menyorot medan yang tidak pasti, dan anda melengkapkan selebihnya dengan catatan tangan. Untuk resit yang jelas, ujian penghurai dengan teks resit biasa mengekstrak kedai, invois, tarikh, item, subjumlah, jumlah dan bayaran dengan betul.
-
-## 4b. Had percuma dan kos
-
-| Perkhidmatan | Percuma | Bila mungkin perlu bayar |
+| Name | Value | Secret? |
 |---|---|---|
-| Tesseract.js / pdf.js | Percuma sepenuhnya (sumber terbuka) | Tidak |
-| Supabase Free | Database 500 MB, Storage 1 GB, 5 GB egress/bulan, 50,000 pengguna aktif | Jika fail resit melebihi kira-kira 1 GB (lebih kurang 2,000–5,000 gambar telefon). Pelan Pro bermula sekitar USD 25 sebulan. **Projek Free dijeda selepas 7 hari tanpa aktiviti**; buka semula di dashboard. Free **tiada sandaran automatik**, jadi gunakan Sandaran ZIP dalam aplikasi secara berkala. |
-| Netlify Free | 100 GB bandwidth/bulan, 300 minit build/bulan | Jarang untuk kegunaan dua orang |
-| GitHub | Repository peribadi percuma | Tidak |
+| `VITE_SUPABASE_URL` | `https://huuldzmljeeubvstzare.supabase.co` | No |
+| `VITE_SUPABASE_ANON_KEY` | the legacy anon key of wawaresit (in `.env.example`) | No (public by design; security comes from RLS) |
 
-Had ini boleh berubah. Semak halaman harga Supabase dan Netlify untuk angka terkini.
+Notes:
+- Only these two are read by the browser. **Do not add `MIRELD_API_KEY` to Netlify.** It is not needed there.
+- Vite reads them at build time. If you change them, trigger a new deploy.
+- `NODE_VERSION=20` is already set in `netlify.toml`.
 
-## 5. Jalankan di laptop
+## Secrets for Supabase (Edge Function only)
 
-```bash
-copy .env.example .env      # Windows  (Mac: cp .env.example .env)
-```
-Buka `.env` dan isi dua nilai daripada **Project Settings → API**:
-```
-VITE_SUPABASE_URL=https://xxxx.supabase.co
-VITE_SUPABASE_ANON_KEY=kunci-anon-atau-publishable
-```
-Kemudian:
-```bash
-npm install
-npm run dev
-```
-Buka http://localhost:5173 dan log masuk.
+Set these in Supabase for project **wawaresit** (Edge Functions > Secrets). Do not paste them in chat.
 
-Untuk mencuba di iPhone pada Wi-Fi yang sama, buka `http://ALAMAT-IP-LAPTOP:5173`. Pemasangan PWA dan ikon memerlukan HTTPS, jadi uji bahagian itu selepas Langkah 7.
+| Name | Value | Status |
+|---|---|---|
+| `MIRELD_API_KEY` | your Mireld key | Needed for AI. Set it once. |
+| `ALLOWED_ORIGIN` | your Netlify address, e.g. `https://your-site.netlify.app` | Recommended. Without it, the function accepts any origin (`*`). |
 
-## 6. Repository GitHub baharu
+`SUPABASE_URL`, `SUPABASE_ANON_KEY` and `SUPABASE_SERVICE_ROLE_KEY` are provided by Supabase automatically.
 
-1. Di github.com cipta repository **baharu dan peribadi**, contoh `wawa-receipt-vault`. Jangan guna repository ZUUWA.
-2. Guna GitHub Desktop: File → Add local repository → pilih folder ini → Publish.
-3. `.gitignore` sudah mengecualikan `.env`, `node_modules` dan `dist`. Sebelum publish, pastikan `.env` tidak disenaraikan.
+## Deploy in one go (no terminal)
 
-## 7. Terbitkan sebagai PWA (Netlify)
+1. **Netlify (choose one):**
+   - **A. From Git (recommended, Netlify builds it):** put this folder in a new, private GitHub repository you own, then in Netlify choose Add new site > Import an existing project. Build command `npm run build` and publish folder `dist` are already in `netlify.toml`.
+   - **B. Build here, drop the result:** a dragged source folder is NOT built by Netlify and will not work. Instead, on your computer run `npm install` then `npm run build` (with the two `VITE_` variables in a `.env` file), and drag the generated `dist` folder onto Netlify (Deploys > Deploy manually).
+2. Add the two `VITE_` variables above, then deploy.
+3. Copy your Netlify address. In Supabase, set `ALLOWED_ORIGIN` to that address (step above).
+4. Open the site, log in with a member account, and check **Home** and **Register** load.
 
-1. Netlify → Add new site → Import from GitHub → pilih repository Wawa.
-2. Build command `npm run build`, publish directory `dist`. Kedua-duanya sudah ditetapkan dalam `netlify.toml`.
-3. Site settings → **Environment variables**: tambah `VITE_SUPABASE_URL` dan `VITE_SUPABASE_ANON_KEY`, kemudian Deploy.
-4. Supabase → Authentication → **URL Configuration** → masukkan alamat Netlify sebagai Site URL.
+## Current state of the AI (important)
 
-**Pasang di iPhone:** buka alamat Netlify dalam **Safari** → butang Kongsi → **Add to Home Screen**. Ikon Wawa pegang resit akan dipaparkan.
-- Jika ikon lama masih kelihatan: padam ikon dari skrin utama, buka Tetapan → Safari → Advanced → Website Data → padam data laman Wawa, kemudian tambah semula.
-- Fail ikon menggunakan `?v=2` dan cache service worker `wawa-shell-v2`, supaya ikon lama tidak terus dipaparkan selepas kemas kini.
+- The function `wawa-ai-extract` is deployed, but **AI is OFF** in the database (`ai_enabled = false`, no daily limit set). Nothing calls Mireld and no credits are spent until you turn it on.
+- Turning AI on needs two decisions from you: the **daily limit** (number of requests) and a go-ahead to start paying for Mireld. Run `supabase/ops/03-ENABLE-AI-DO-NOT-RUN-until-approved.sql` only after that.
+- To stop AI at any time: `select public.wawa_set_setting('ai_enabled', 'false'::jsonb);`
+- AI only sees the **OCR text** of one receipt. It never receives the image or PDF. Its suggestion is shown for review; nothing is saved until the user confirms.
 
-## 8. Senarai ujian (belum dijalankan — sila tanda selepas mencuba)
+## Before you turn AI on: privilege check
 
-| # | Ujian | Cara | Status |
-|---|---|---|---|
-| 1 | Log masuk | Log masuk di laptop dan iPhone | ☐ |
-| 2 | Kamera iPhone | Muat naik → pilih ANIS → **Ambil Gambar Resit** → Guna gambar → Hantar | ☐ |
-| 3 | JPG / PNG / PDF CamScanner | Pilih fail → Hantar | ☐ |
-| 4 | Bacaan sebenar | Hasil bacaan muncul dengan status "Perlu semakan" | ☐ |
-| 5 | Resit + catatan tangan | Guna `test-fixtures/caltex-with-handwritten-notes.jpg` (lihat Bahagian 9) | ☐ |
-| 6 | Sahkan & simpan | Semak dan simpan → status "Disahkan", fail berpindah ke `ANIS/2026/01_Januari/…` | ☐ |
-| 7 | Daftar | Rekod muncul; cari, tapis folder/bulan/tarikh/kategori, susun | ☐ |
-| 8 | Segerak | Sunting di laptop → iPhone dikemas kini sendiri (realtime) | ☐ |
-| 9 | Sunting & padam | Tukar jumlah, simpan, buka semula; padam dengan pengesahan | ☐ |
-| 10 | Pendua | Muat naik fail yang sama sekali lagi → "Fail yang sama sudah disimpan" | ☐ |
-| 11 | Pindah folder | Pindah ke FIRDAUS → fail asal kekal dan boleh dibuka | ☐ |
-| 12 | Fail asal | Buka saiz penuh / Buka PDF | ☐ |
-| 13 | Eksport XLSX | Sandaran & Eksport → Excel → buka dalam Excel | ☐ |
-| 14 | Sandaran & pulih | Buat sandaran ZIP → Pulihkan → semak kiraan | ☐ |
-| 15 | Resit kabur | Muat naik resit pudar → "Jumlah kabur"/"Sukar dibaca" → tambah catatan tangan → sahkan | ☐ |
-| 16 | Keselamatan | DevTools → Network: tiada panggilan ke api.anthropic.com; tiada service-role key dalam Sources | ☐ |
+The AI RPCs `wawa_ai_begin` and `wawa_ai_finish` must be callable by `service_role` only. An earlier check showed they may also be granted to `authenticated` on wawaresit.
 
-## 9. Fungsi resit + catatan tangan
+1. Run `supabase/ops/04-diagnose-ai-privileges-READONLY.sql` in SQL Editor (read-only) and check the output.
+2. If `authenticated` or `anon` can run them, run `05-fix-ai-function-privileges.sql` (needs approval), then `06-verify-final-privileges-READONLY.sql`.
 
-Jika resit kabur atau pudar, tampal resit pada kertas dan tulis di sebelahnya: tarikh, nama kedai, tujuan, jumlah dan no. transaksi. Kemudian ambil satu gambar yang mengandungi kedua-duanya.
+## Data flow (summary)
 
-- Claude membaca **resit bercetak** dan **tulisan tangan** secara berasingan. Kedua-duanya dipaparkan bersebelahan di skrin rekod: "Daripada resit bercetak" dan "Daripada catatan tulisan tangan".
-- Nilai bercetak digunakan jika jelas. Jika bercetak tiada atau kabur, nilai tulisan tangan dicadangkan dan ditanda **"Catatan tangan"**.
-- Jika tarikh, jumlah, no. transaksi atau nama kedai **bercanggah**, tiada nilai dipilih secara automatik. Medan itu dikosongkan dan anda mesti memilih "Bercetak", "Tulisan tangan" atau "Masukkan sendiri" sebelum boleh menyimpan.
-- Setiap medan menunjukkan sumbernya: Tercetak pada resit / Catatan tangan / Disimpulkan Wawa / Dimasukkan oleh anda. Bacaan pertama Wawa kekal disimpan.
-- Fail gambar asal disimpan tanpa diubah. Untuk foto melebihi 4.5 MB, satu salinan kecil dibuat untuk bacaan sahaja dan dipadam selepas pengesahan.
+- Upload and OCR (Tesseract.js) run in the browser. Files stay on the device as drafts until the user confirms.
+- Confirmed records go to Supabase with status `confirmed`. OCR text goes to `wawa_receipt_text`.
+- Delete moves a record to **Recently Deleted**. Restore and permanent delete (needs the WR number) are in More > Recently Deleted.
+- Backup and restore use the Rev3 RPCs (`wawa_restore_*`). Add missing is the default. Overwrite needs the WR number, per record.
 
-**Apa yang saya baca sendiri pada gambar contoh (untuk perbandingan, bukan output aplikasi):**
-- **Resit bercetak:** Caltex, MULIAJAYA BUKIT GANTANG SERVICE STATION, Taiping, Perak; tarikh 06/01/26; 95 Techron 25.125 L; subsidi RON95 −RM14.32; Total RM50.00; Cash RM50.00; Transaction number 02001149…
-- **Tulisan tangan:** 6/1/26; "Mulajaya Bukit Gantang service station"; "95 Techron RM50.00"; "Txn no: 02001149…"
-- **Jangkaan:** tarikh 2026-01-06 dan jumlah RM50.00 sepadan. Jika ejaan nama kedai (Muliajaya/Mulajaya) atau mana-mana digit no. transaksi dibaca berbeza, medan itu akan diminta untuk anda sahkan.
-- **Belum disahkan:** gambar ini diambil secara melintang. Arahan kepada Claude meminta ia membaca dalam apa jua orientasi, tetapi ini belum diuji dengan kunci API sebenar.
+## Known limits and what is NOT verified
 
-## 10. Data dan privasi
+- **Not built here.** The sandbox has no network, so `npm install` and `npm run build` were not run. Netlify's build is the first real build. If it fails, send the log.
+- **Not tested against the live database.** Tests use fakes that mirror the Rev3 rules. The live triggers and RPC privileges still need the checks above.
+- **Tesseract** downloads its language data from a CDN on first use. The first OCR needs internet access.
+- **Old file backups** (v1 stored files) are listed but not restored. Rev3 has no file storage.
+- **No `package-lock.json`** is included. Netlify installs the latest matching versions. Pin them after the first successful build if you want reproducible builds.
+- **`xlsx`** is installed from the SheetJS CDN, as in v1.2.0.
+- **Mobile layout** has not been checked on a phone.
+- The duplicate `cat_uncertain` key in `src/i18n.js` is from v1 and was left unchanged. It only causes a build warning.
 
-Gambar resit dibaca **dalam peranti anda** dan tidak dihantar ke mana-mana perkhidmatan AI. Fail asal dan rekod disimpan hanya dalam projek Supabase anda (bucket peribadi + RLS). Data bahasa OCR dimuat turun dari jsDelivr; hanya fail bahasa yang dimuat turun, tiada data resit dihantar.
+## Local checks (optional, after `npm install`)
 
-## 11. Had yang diketahui
-
-- Tiada mod luar talian untuk rekod. Aplikasi perlu internet untuk menyimpan dan membaca resit; hanya rangka aplikasi disimpan dalam cache.
-- Sandaran memuat turun semua fail ke pelayar. Untuk ribuan resit, proses ini mungkin mengambil masa beberapa minit.
-- Resit tanpa tarikh disimpan sementara mengikut tarikh muat naik dan kekal "Perlu semakan" sehingga tarikh ditetapkan.
-- Ketepatan bacaan bergantung pada kualiti gambar dan model Claude. Setiap resit perlu disahkan sebelum dikira dalam jumlah.
+    npm run build
+    node tests/unit/run.mjs

@@ -1,15 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Wawa from '../components/Wawa';
 import { Icon, Dialog, Header } from '../components/ui';
-import { uploadReceipt, fileKind } from '../lib/api';
-import { fill, FOLDERS } from '../lib/format';
+import { processFile, fileKind, vendorHistory } from '../lib/api';
+import { fill, FOLDERS, CAT_NAMES } from '../lib/format';
 
 let seq = 0;
-const STEP = { queued: 0, uploading: 1, reading: 2 };
+const STEP = { queued: 0, reading: 1 };
+const ERR = ['failed', 'bad', 'big', 'empty'];
 
 export default function Upload({ app }) {
-  const { t, settings, categories } = app;
-  const catNames = categories.map((c) => c.name);
+  const { t, settings, categories, receipts } = app;
+  const catNames = CAT_NAMES;
   const limitMb = Number(settings.upload_limit_mb || 20);
   const [folder, setFolder] = useState(null);
   const [staged, setStaged] = useState([]);
@@ -29,29 +30,36 @@ export default function Upload({ app }) {
   const onCamera = (e) => { const f = e.target.files?.[0]; if (f) setCapture(toStaged(f)); e.target.value = ''; };
   const upd = (key, patch) => setJobs((js) => js.map((j) => (j.key === key ? { ...j, ...patch } : j)));
 
+  async function runOne(key, file, dest, opts = {}) {
+    upd(key, { stage: 'reading', done: false, prog: null });
+    try {
+      const res = await processFile(file, dest, limitMb, catNames, vendorHistory(receipts), { ...opts, onProgress: (p) => upd(key, { prog: p }) });
+      const keep = res.failedPages?.length ? file : null; // keep the file in memory only while a retry is possible
+      upd(key, { done: true, stage: res.outcome, res, file: keep, dest, dupId: res.existing?.id, dupNo: res.existing?.receipt_no, dupDeleted: !!res.existing?.deleted, error: res.error });
+      if (res.saved?.length) app.notify(fill(t.upFound, { n: res.saved.length }), res.saved.every((x) => x.reason === 'confirm') ? 'happy' : 'confused');
+    } catch (e) {
+      upd(key, { done: true, stage: 'failed', error: e.message || String(e), file, dest });
+    }
+    app.refresh();
+  }
   async function run(dest) {
     setAskFolder(false);
     const items = staged; setStaged([]);
-    const newJobs = items.map((s) => ({ key: s.key, name: s.name, ext: s.ext, stage: 'queued', done: false }));
     if (!active.length) batchStart.current = Date.now();
-    setJobs((js) => [...newJobs, ...js]);
+    setJobs((js) => [...items.map((s) => ({ key: s.key, name: s.name, ext: s.ext, stage: 'queued', done: false })), ...js]);
     for (const s of items) {
-      try {
-        const res = await uploadReceipt(s.file, dest, limitMb, catNames, { rotation: s.rot, onStage: (stage, rec) => upd(s.key, { stage, recId: rec?.id }), onProgress: (p) => upd(s.key, { prog: p }) });
-        upd(s.key, { done: true, stage: res.outcome, reason: res.reason, recId: res.record?.id, dupId: res.existing?.id, dupNo: res.existing?.receipt_no, error: res.error });
-        if (res.outcome === 'review' && res.reason === 'confirm') app.notify(t.stages.review, 'happy');
-      } catch (e) {
-        upd(s.key, { done: true, stage: 'failed', error: e.message || String(e) });
-      }
       if (s.img) URL.revokeObjectURL(s.img);
-      app.refresh();
+      await runOne(s.key, s.file, dest, { rotation: s.rot });
     }
   }
+  const retryJob = (j, rot) => runOne(j.key, j.file, j.dest, { force: true, onlyPages: j.res?.failedPages?.length && !rot ? j.res.failedPages : null, rotation: rot ?? null });
+  const forget = (j) => setJobs((js) => js.filter((x) => x.key !== j.key));
   const submit = () => (folder ? run(folder) : setAskFolder(true));
 
-  const fails = jobs.filter((j) => j.done && ['failed', 'bad', 'big', 'nokey'].includes(j.stage)).length;
-  const checks = jobs.filter((j) => j.stage === 'review' && j.reason && j.reason !== 'confirm').length;
-  const reads = jobs.filter((j) => j.stage === 'review').length;
+  const fails = jobs.filter((j) => j.done && ERR.includes(j.stage)).length;
+  const found = jobs.reduce((a, j) => a + (j.res?.saved?.length || 0), 0);
+  const checks = jobs.reduce((a, j) => a + (j.res?.saved?.filter((x) => x.reason !== 'confirm').length || 0), 0);
+  const reads = found;
   let mood = 'neutral', msg = t.upIdle;
   if (active.length) { mood = active.length >= 3 && Date.now() - batchStart.current > 2200 ? 'tired' : 'neutral'; msg = mood === 'tired' ? t.upTired : fill(t.upBusy, { n: active.length }); }
   else if (staged.length && !folder) { mood = 'confused'; msg = t.upNoFolder; }
@@ -63,7 +71,7 @@ export default function Upload({ app }) {
   return (
     <>
       <input ref={camRef} type="file" accept="image/*" capture="environment" style={{ display: 'none' }} onChange={onCamera} />
-      <input ref={fileRef} type="file" multiple accept=".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf" style={{ display: 'none' }} onChange={onFiles} />
+      <input ref={fileRef} type="file" multiple accept=".pdf,application/pdf,.jpg,.jpeg,.png,image/jpeg,image/png" style={{ display: 'none' }} onChange={onFiles} />
       <Header kicker={t.intake} title={t.uploadReceipt} />
       <div className={'speech' + tone} style={{ borderBottomWidth: 1 }}><Wawa mood={mood} size={64} pulse={app.celebrate} /><p style={{ flex: 1 }}>{msg}</p></div>
       <div className="pad" style={{ paddingBottom: 0 }}>
@@ -82,9 +90,10 @@ export default function Upload({ app }) {
       </div>
       <div className="pad">
         <div className="label" style={{ marginBottom: 6 }}>{t.stepAdd}</div>
-        <button className="btn btn-primary btn-wide" onClick={() => camRef.current?.click()}><Icon.camera />{t.camera}</button>
-        <button className="btn btn-secondary btn-wide" style={{ marginTop: 8, padding: '14px 16px' }} onClick={() => fileRef.current?.click()}><Icon.file />{t.chooseFiles}</button>
+        <button className="btn btn-primary btn-wide" onClick={() => fileRef.current?.click()}><Icon.file />{t.choosePdf}</button>
+        <button className="btn btn-secondary btn-wide" style={{ marginTop: 8, padding: '14px 16px' }} onClick={() => camRef.current?.click()}><Icon.camera />{t.camera}</button>
         <div className="muted" style={{ marginTop: 8 }}>{fill(t.fileRules, { mb: limitMb })}</div>
+        <div style={{ marginTop: 10, padding: '8px 10px', background: 'var(--butter)', fontSize: 12 }}>{t.privacyNote}</div>
       </div>
       {staged.length > 0 && (
         <>
@@ -107,18 +116,37 @@ export default function Upload({ app }) {
         <>
           <div style={{ padding: '16px 20px 8px', display: 'flex', alignItems: 'baseline' }}><h6 style={{ margin: 0, flex: 1 }}>{t.session}</h6><span className="muted">{fill(t.jobSummary, { d: jobs.length - active.length, n: jobs.length })}</span></div>
           {jobs.map((j) => {
-            const err = ['failed', 'bad', 'big', 'nokey'].includes(j.stage);
-            const step = j.done ? 4 : STEP[j.stage] ?? 0;
-            const text = j.stage === 'dup' ? fill(t.stages.dup, { id: j.dupNo }) : j.stage === 'big' ? fill(t.stages.big, { mb: limitMb }) : j.stage === 'failed' ? fill(t.stages.failed, { e: j.error || '' }) : j.stage === 'reading' && j.prog ? (j.prog.phase === 'download' ? fill(t.stages.download, { p: j.prog.pct }) : j.prog.phase === 'orient' ? t.stages.orient : fill(t.stages.readPct, { p: j.prog.pct })) : (t.stages[j.stage] || '') + (j.stage === 'review' && j.reason && j.reason !== 'confirm' ? ' · ' + t.kinds[j.reason] : '');
+            const err = j.done && ERR.includes(j.stage);
+            const r = j.res;
+            const step = j.done ? 2 : STEP[j.stage] ?? 0;
+            const p = j.prog;
+            const progText = !p ? t.stages.reading : (p.pages > 1 ? fill(t.pageProg, { p: p.page, n: p.pages }) + ' · ' : '') + (p.phase === 'download' ? fill(t.stages.download, { p: p.pct }) : p.phase === 'orient' ? t.stages.orient : p.phase === 'enhance' ? t.stages.enhance : fill(t.stages.readPct, { p: p.pct ?? 0 }));
+            const text = !j.done ? (j.stage === 'queued' ? t.stages.queued : progText)
+              : j.stage === 'dup' ? fill(j.dupDeleted ? t.stages.dupDeleted : t.stages.dup, { id: j.dupNo }) : j.stage === 'big' ? fill(t.stages.big, { mb: limitMb }) : j.stage === 'bad' ? t.stages.bad
+              : j.error === 'PDF_UNREADABLE' ? t.stages.pdfBad : j.stage === 'empty' ? t.stages.empty : j.stage === 'failed' && !r?.pageCount ? fill(t.stages.failed, { e: j.error || '' }) : '';
+            const okN = r?.saved?.filter((x) => x.reason === 'confirm').length || 0;
             return (
               <div key={j.key} style={{ padding: '12px 20px', borderTop: '1px solid var(--color-divider)', display: 'flex', gap: 12 }}>
                 <div className="thumb" style={{ width: 34, height: 42 }}>{j.ext}</div>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div className="ell" style={{ fontSize: 13, fontWeight: 600 }}>{j.name}</div>
-                  <div style={{ fontSize: 12, marginTop: 2, color: err ? 'var(--err)' : j.done ? 'var(--color-accent-700)' : 'var(--color-neutral-700)' }}>{text}</div>
-                  <div className="steps">{[0, 1, 2, 3].map((i) => <div key={i} style={{ background: err && j.done ? '#C9425F' : i < step ? (j.stage === 'review' && j.reason !== 'confirm' && i === 3 ? '#FFF0B3' : 'var(--rose)') : i === step && !j.done ? 'var(--color-accent)' : undefined }} />)}</div>
-                  {(j.recId && j.done) && <button className="btn btn-ghost" style={{ fontSize: 13, padding: '6px 0 0' }} onClick={() => app.open(j.recId)}>{t.checkSave} →</button>}
-                  {j.dupId && <button className="btn btn-ghost" style={{ fontSize: 13, padding: '6px 0 0' }} onClick={() => app.open(j.dupId)}>{t.openExisting} →</button>}
+                  {text && <div style={{ fontSize: 12, marginTop: 2, color: err ? 'var(--err)' : 'var(--color-neutral-700)' }}>{text}</div>}
+                  {j.done && r?.pageCount > 0 && <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(118px, 1fr))', gap: 4, marginTop: 6, fontSize: 12 }}>
+                    <span>{fill(t.sumPages, { n: r.pageCount })}</span><span>{fill(t.sumFound, { n: r.saved.length })}</span>
+                    <span style={{ color: 'var(--color-accent-700)' }}>{fill(t.sumOk, { n: okN })}</span><span style={{ color: '#7A5B00' }}>{fill(t.sumCheck, { n: r.saved.length - okN })}</span>
+                    {r.failedPages.length > 0 && <span style={{ color: 'var(--err)' }}>{fill(t.sumFailed, { l: r.failedPages.join(', ') })}</span>}
+                    {r.blankPages.length > 0 && <span className="muted">{fill(t.sumBlank, { l: r.blankPages.join(', ') })}</span>}
+                    {r.skipped > 0 && <span className="muted">{fill(t.sumSkipped, { n: r.skipped })}</span>}
+                    {r.truncated && <span style={{ color: 'var(--err)' }}>{fill(t.sumTrunc, { n: r.pagesRead })}</span>}
+                  </div>}
+                  <div className="steps">{[0, 1, 2, 3].map((i) => <div key={i} style={{ background: err ? '#C9425F' : j.done ? (i === 3 && r?.saved?.length !== okN ? '#FFF0B3' : 'var(--rose)') : i <= step ? 'var(--color-accent)' : undefined }} />)}</div>
+                  <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap' }}>
+                    {r?.saved?.length > 0 && <button className="btn btn-ghost" style={{ fontSize: 13, padding: '6px 0 0' }} onClick={() => (r.saved.length === 1 ? app.open(r.saved[0].id) : app.go('review'))}>{t.checkSave} →</button>}
+                    {j.dupId && <button className="btn btn-ghost" style={{ fontSize: 13, padding: '6px 0 0' }} onClick={() => app.open(j.dupId)}>{t.openExisting} →</button>}
+                    {j.done && j.file && <button className="btn btn-ghost" style={{ fontSize: 13, padding: '6px 0 0' }} onClick={() => retryJob(j)}>↻ {t.retryPages}</button>}
+                    {j.done && j.file && <button className="btn btn-ghost" style={{ fontSize: 13, padding: '6px 0 0' }} onClick={() => retryJob(j, 90)}>↻ {t.retryRot}</button>}
+                    {j.done && j.file && <button className="btn btn-ghost" style={{ fontSize: 13, padding: '6px 0 0', color: 'var(--color-text)' }} onClick={() => forget(j)}>{t.dismiss}</button>}
+                  </div>
                 </div>
               </div>
             );

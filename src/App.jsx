@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { supabase, configured } from './lib/supabase';
 import * as api from './lib/api';
+import { openDrafts, listDrafts, subscribe } from './lib/drafts';
 import { makeT } from './i18n';
 import { fill } from './lib/format';
 import { EMPTY_FILTERS } from './lib/filters';
@@ -22,6 +23,7 @@ export default function App() {
   const [session, setSession] = useState(undefined);
   const [member, setMember] = useState(null);
   const [receipts, setReceipts] = useState([]);
+  const [deleted, setDeleted] = useState([]);   // Recently Deleted (soft-deleted register rows)
   const [categories, setCategories] = useState([]);
   const [settings, setSettings] = useState({});
   const [loaded, setLoaded] = useState(false);
@@ -32,6 +34,11 @@ export default function App() {
   const [toast, setToast] = useState(null);
   const [celebrate, setCelebrate] = useState(0);
   const toastTimer = useRef(null);
+  const [, bumpDrafts] = useReducer((x) => x + 1, 0);
+
+  // Local drafts (this device only). Re-render whenever a draft changes.
+  useEffect(() => subscribe(bumpDrafts), []);
+  useEffect(() => { openDrafts(session?.user?.id || null); }, [session?.user?.id]);
 
   useEffect(() => {
     if (!configured) return;
@@ -47,8 +54,9 @@ export default function App() {
 
   const refresh = useCallback(async () => {
     try {
-      const [r, c, s] = await Promise.all([api.listReceipts(), api.listCategories(), api.getSettings()]);
-      setReceipts(r); setCategories(c); setSettings(s); setLoadError(null);
+      const [all, c, s] = await Promise.all([api.listAllReceipts(), api.listCategories(), api.getSettings()]);
+      setReceipts(all.filter((x) => !x.deleted_at)); setDeleted(all.filter((x) => x.deleted_at));
+      setCategories(c); setSettings(s); setLoadError(null);
     } catch (e) { setLoadError(e.message || String(e)); }
     setLoaded(true);
   }, []);
@@ -87,8 +95,11 @@ export default function App() {
       <button className="btn btn-secondary" onClick={() => supabase.auth.signOut()}>{t.signOut}</button></Centered>
   );
 
-  const reviewCount = receipts.filter((r) => r.status === 'review' || r.status === 'failed').length;
-  const app = { t, lang, setLang, session, receipts, categories, settings, setSettings, refresh, notify, fail, celebrate, apiStatus, setApiStatus, go, open, back, nav, filters, setFilters, reviewCount };
+  // records = local drafts + register rows. Used by Review, Detail and Home.
+  // receipts (active register rows only) is still used by Register, More, exports and totals. deleted = Recently Deleted.
+  const records = [...listDrafts(), ...receipts];
+  const reviewCount = records.filter((r) => r.status === 'review' || r.status === 'failed').length;
+  const app = { t, lang, setLang, session, receipts, deleted, records, categories, settings, setSettings, refresh, notify, fail, celebrate, apiStatus, setApiStatus, go, open, back, nav, filters, setFilters, reviewCount };
   const cur = nav.tab === 'detail' ? nav.prev : nav.tab;
   const tabs = [['home', t.home], ['register', t.register], ['upload', t.upload], ['review', t.review], ['more', t.more]];
 

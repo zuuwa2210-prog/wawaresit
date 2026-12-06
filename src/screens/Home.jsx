@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
 import Wawa from '../components/Wawa';
 import { Icon, Seg, StatusTag } from '../components/ui';
-import { COUNTED, money, fill, fmtDate, klMonth, addMonths, MON, FOLDERS } from '../lib/format';
+import { COUNTED, money, fill, fmtDate, klMonth, addMonths, MON, FOLDERS , catLabel } from '../lib/format';
 
 export default function Home({ app }) {
-  const { t, lang, receipts: R, settings } = app;
+  const { t, lang, settings } = app;
+  const R = app.records;   // local drafts + register rows (drafts are only counted for review)
   const [range, setRange] = useState('month');
   const [folder, setFolder] = useState('');
   const now = klMonth();
@@ -18,7 +19,7 @@ export default function Home({ app }) {
   const byMonth = Object.fromEntries(months.map((k) => [k, sum(counted.filter((r) => (!folder || r.folder === folder) && (r.receipt_date || '').startsWith(k)))]));
   const maxM = Math.max(1, ...Object.values(byMonth));
   const cats = {};
-  inRange.forEach((r) => { cats[r.category || 'Uncategorized'] = (cats[r.category || 'Uncategorized'] || 0) + Number(r.total || 0); });
+  inRange.forEach((r) => { const k = catLabel(r.category) || t.catPending; cats[k] = (cats[k] || 0) + Number(r.total || 0); });
   const catArr = Object.entries(cats).sort((a, b) => b[1] - a[1]).slice(0, 6);
   const recent = [...R].sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 5);
   const mood = failed.length ? 'stressed' : 'happy';
@@ -32,7 +33,8 @@ export default function Home({ app }) {
       </div>
       <div className="speech"><Wawa mood={mood} size={72} pulse={app.celebrate} /><div style={{ flex: 1, minWidth: 0 }}><p>{msg}</p>
         {(reviewList.length + failed.length) > 0 && <button className="btn btn-ghost" style={{ fontSize: 13, padding: '4px 0', color: 'var(--color-accent-700)' }} onClick={() => app.go('review')}>{t.openReview} →</button>}</div></div>
-      <div className="pad" style={{ paddingBottom: 0 }}><button className="btn btn-primary btn-wide" onClick={() => app.go('upload')}><Icon.upload />{t.uploadReceipt}</button></div>
+      <div className="pad" style={{ paddingBottom: 0 }}><button className="btn btn-primary btn-wide" onClick={() => app.go('upload')}><Icon.upload />{t.uploadPdf}</button>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginTop: 8 }}><button className="btn btn-secondary" style={{ padding: '12px 14px' }} onClick={() => app.go('register')}>{t.registerTitle}</button><button className="btn btn-secondary" style={{ padding: '12px 14px' }} onClick={() => app.go('more', 'backup')}>{t.exportExcel}</button></div></div>
       <div className="pad" style={{ paddingBottom: 0 }}><Seg value={folder} onChange={setFolder} options={[{ v: '', label: t.bothFolders }, ...FOLDERS.map((f) => ({ v: f, label: f }))]} /></div>
       <div className="lines">{[['month', t.thisMonth], ['3m', t.m3], ['all', t.all]].map(([k, l]) => <button key={k} aria-pressed={range === k} onClick={() => setRange(k)}>{l}</button>)}</div>
       <div className="grid2">

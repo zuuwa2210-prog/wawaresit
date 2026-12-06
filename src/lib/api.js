@@ -1,7 +1,8 @@
 import { supabase, BUCKET } from './supabase';
-import { pathFor, isPending, FOLDERS, MONEY_FIELDS } from './format';
+import { FOLDERS, MONEY_FIELDS, isApproved, COUNTED } from './format';
 import { ocrFile } from './ocr';
-import { parseReceipt } from './parse';
+import { parseReceipt, splitReceipts, vendorKey } from './parse';
+import { listDrafts, putDraft, updateDraft, removeDraft, isDraftId, putFile, getFile } from './drafts';
 
 const ALLOWED = { 'image/jpeg': 'jpg', 'image/png': 'png', 'application/pdf': 'pdf' };
 export const EDIT_FIELDS = ['receipt_date', 'merchant', 'invoice_no', 'category', 'description', 'subtotal', 'tax', 'discount', 'total', 'payment_method', 'project', 'notes'];
@@ -20,93 +21,122 @@ export async function sha256(file) {
   return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export async function logActivity(rec, action, detail = '') {
-  await supabase.from('wawa_activity').insert({ receipt_id: rec?.id ?? null, receipt_no: rec?.receipt_no ?? null, action, detail: String(detail) });
+async function sha256Text(text) {
+  const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export async function findByHash(hash) {
-  const { data } = await supabase.from('wawa_receipts').select('id,receipt_no').eq('file_hash', hash).maybeSingle();
-  return data;
+const newDraftId = () => 'd_' + (globalThis.crypto?.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
+
+export const findBySource = async (hash) => {
+  const { data } = await supabase.from('wawa_receipts').select('id,receipt_no,deleted_at').eq('source_hash', hash).limit(1);
+  return data?.[0] || null;
+};
+
+// Vendor → category learnt from confirmed records (rev3 and legacy words).
+export function vendorHistory(receipts) {
+  const m = {};
+  receipts.filter((r) => COUNTED(r.status) && r.merchant && r.category).forEach((r) => {
+    const k = vendorKey(r.merchant); if (!k) return;
+    m[k] = m[k] || {}; m[k][r.category] = (m[k][r.category] || 0) + 1;
+  });
+  const out = {};
+  for (const [k, cats] of Object.entries(m)) { const [category, n] = Object.entries(cats).sort((a, b) => b[1] - a[1])[0]; out[k] = { category, n }; }
+  return out;
 }
 
-const CORE = ['receipt_date', 'merchant', 'invoice_no', 'description', 'subtotal', 'tax', 'discount', 'total', 'payment_method'];
+const pagesLabel = (p) => (p.length > 1 ? p[0] + '-' + p[p.length - 1] : String(p[0]));
 
-// Read a stored receipt with free in-browser OCR, then save the suggested values for the user to check.
-// Nothing is marked confirmed here; the record always goes to "review".
-export async function readAndSave(rec, blob, categoryNames, { rotation = null, onProgress } = {}) {
-  try {
-    const ocr = await ocrFile(blob, rec.file_mime, { rotation, onProgress });
-    const p = parseReceipt(ocr.lines, categoryNames);
-    const sources = {};
-    CORE.forEach((k) => { sources[k] = p.values[k] === null ? 'missing' : (k === 'description' ? 'inferred' : 'printed'); });
-    sources.category = 'inferred'; sources.project = 'missing'; sources.notes = 'missing';
-    const conf = ocr.confidence >= 85 ? 'high' : ocr.confidence >= 60 ? 'medium' : 'low';
-    const upd = {
-      ...p.values, category: p.category, field_sources: sources, original_values: { ...p.values, category: p.category },
-      printed_values: p.values, conflicts: [], confidence: conf, status: 'review', review_reason: p.reason, error_message: null,
-      extraction: { engine: 'tesseract.js', source: ocr.source, ocr_confidence: ocr.confidence, rotation: ocr.rotation, uncertain_fields: p.uncertain, category_confidence: p.categoryConfidence, text: (ocr.text || '').slice(0, 20000) },
-    };
-    must(await supabase.from('wawa_receipts').update(upd).eq('id', rec.id));
-    await logActivity(rec, 'extracted', String(CORE.filter((k) => p.values[k] !== null).length));
-    await logActivity(rec, 'flagged', p.reason);
-    return { ok: true, reason: p.reason };
-  } catch (e) {
-    const msg = 'OCR: ' + (e?.message || String(e));
-    await supabase.from('wawa_receipts').update({ status: 'failed', review_reason: 'failed', error_message: msg }).eq('id', rec.id);
-    await logActivity(rec, 'failed', msg);
-    return { ok: false, error: msg };
-  }
-}
-
-export async function uploadReceipt(file, folder, limitMb, categoryNames, { rotation = null, onStage, onProgress } = {}) {
+// Read a PDF/photo on this device and keep each receipt in it as a LOCAL draft.
+// Nothing is written to Supabase here. The original file is kept on this device (IndexedDB) until confirm or discard.
+export async function processFile(file, folder, limitMb, categoryNames, history, { rotation = null, onlyPages = null, force = false, onProgress } = {}) {
   if (!FOLDERS.includes(folder)) throw new Error('FOLDER_REQUIRED');
   const kind = fileKind(file);
   if (!kind) return { outcome: 'bad' };
   if (file.size > limitMb * 1048576) return { outcome: 'big' };
   const hash = await sha256(file);
-  const existing = await findByHash(hash);
-  if (existing) return { outcome: 'dup', existing };
-
-  onStage?.('uploading');
-  const path = `${folder}/_pending/${crypto.randomUUID()}.${kind.ext}`;
-  must(await supabase.storage.from(BUCKET).upload(path, file, { contentType: kind.type, upsert: false }));
-  const { data: rec, error } = await supabase.from('wawa_receipts').insert({
-    folder, status: 'processing', file_path: path, file_name: file.name, file_hash: hash, file_mime: kind.type, file_size: file.size,
-  }).select().single();
-  if (error) {
-    await supabase.storage.from(BUCKET).remove([path]);
-    if (error.code === '23505') return { outcome: 'dup', existing: await findByHash(hash) };
-    throw error;
+  if (!force) {
+    const local = listDrafts().find((d) => d.source_hash === hash);
+    if (local) return { outcome: 'dup', existing: { id: local.id, receipt_no: 'Draft' } };
+    const existing = await findBySource(hash);
+    if (existing) return { outcome: 'dup', existing: { id: existing.id, receipt_no: existing.receipt_no, deleted: !!existing.deleted_at } };
   }
-  await logActivity(rec, 'uploaded', file.name);
-  onStage?.('reading', rec);
-  const res = await readAndSave(rec, file, categoryNames, { rotation, onProgress });
-  return { outcome: res.ok ? 'review' : 'failed', record: rec, reason: res.reason, error: res.error };
+  let ocr;
+  try { ocr = await ocrFile(file, kind.type, { rotation, onlyPages, onProgress }); }
+  catch (e) { return { outcome: 'failed', error: e.message === 'PDF_UNREADABLE' ? 'PDF_UNREADABLE' : 'OCR: ' + (e?.message || e) }; }
+  const failedPages = ocr.pages.filter((p) => p.error).map((p) => p.page);
+  const blankPages = ocr.pages.filter((p) => !p.error && p.lines.map((l) => l.text).join('').replace(/\s/g, '').length < 25).map((p) => p.page);
+  const segs = splitReceipts(ocr.pages);
+
+  // Keep the original file on this device so "Read again" works later. If the browser cannot store it, drafts still work without retry.
+  let hasFile = false;
+  try { await putFile(hash, file); hasFile = true; } catch { hasFile = false; }
+
+  const now = new Date().toISOString();
+  const saved = [];
+  for (const sg of segs) {
+    const p = parseReceipt(sg.lines, categoryNames, history);
+    const sources = {};
+    const CORE = ['receipt_date', 'merchant', 'invoice_no', 'description', 'subtotal', 'tax', 'discount', 'total', 'payment_method'];
+    CORE.forEach((k) => { sources[k] = p.values[k] === null ? 'missing' : (k === 'description' ? 'inferred' : 'printed'); });
+    sources.category = 'inferred'; sources.project = 'missing'; sources.notes = 'missing';
+    const reason = sg.note && p.reason === 'confirm' ? 'split_check' : p.reason;
+    const text = sg.lines.map((l) => l.text).join('\n').slice(0, 20000);
+    const draft = {
+      id: newDraftId(), local: true, folder, status: 'review', review_reason: reason, ...p.values, category: p.category,
+      receipt_no: null, currency: 'MYR', project: null, notes: null,
+      category_confidence: p.categoryConfidence, category_reason: p.categoryReason,
+      items: p.items, amount_candidates: p.amountCandidates,
+      field_sources: sources, original_values: { ...p.values, category: p.category }, printed_values: p.values, conflicts: [], handwritten_values: null, has_handwriting: false,
+      confidence: sg.confidence >= 85 ? 'high' : sg.confidence >= 60 ? 'medium' : 'low',
+      source_name: file.name || 'Camera.jpg', source_hash: hash, source_pages: pagesLabel(sg.pages), source_segment: sg.segment,
+      file_mime: kind.type, file_size: file.size, fileKey: hash, hasFile, duplicate_of: null, error_message: null,
+      extraction: { engine: 'tesseract.js', source: sg.source, ocr_confidence: sg.confidence, rotation: sg.rotation, uncertain_fields: p.uncertain, split: sg.note, page_count: ocr.pageCount, text },
+      created_at: now, updated_at: now,
+    };
+    putDraft(draft);
+    saved.push({ id: draft.id, receipt_no: null, reason });
+  }
+  return { outcome: saved.length ? 'review' : (failedPages.length ? 'failed' : 'empty'), pageCount: ocr.pageCount, truncated: ocr.truncated, pagesRead: ocr.pages.length, failedPages, blankPages, saved, skipped: 0 };
 }
 
-// Re-read the original file from Storage (e.g. after a failure, or with a different rotation).
-export async function retry(rec, categoryNames, { rotation = null, onProgress } = {}) {
-  await logActivity(rec, 'retry', rotation === null ? '' : rotation + '°');
-  await supabase.from('wawa_receipts').update({ status: 'processing', error_message: null }).eq('id', rec.id);
-  const { data: blob, error } = await supabase.storage.from(BUCKET).download(rec.file_path);
-  if (error || !blob) {
-    const msg = 'File: ' + (error?.message || 'not found');
-    await supabase.from('wawa_receipts').update({ status: 'failed', review_reason: 'failed', error_message: msg }).eq('id', rec.id);
-    return { ok: false, error: msg };
-  }
-  return readAndSave(rec, blob, categoryNames, { rotation, onProgress });
+// Read again (OCR) a local draft from its stored file. Only the device is updated. Supabase is not touched.
+async function retryDraft(rec, categoryNames, { rotation = null, onProgress } = {}) {
+  if (!rec.hasFile) return { ok: false, error: 'NO_FILE' };
+  const blob = await getFile(rec.fileKey).catch(() => null);
+  if (!blob) return { ok: false, error: 'NO_FILE' };
+  try {
+    const ocr = await ocrFile(blob, rec.file_mime, { rotation, onProgress });
+    const lines = ocr.pages.flatMap((p) => p.lines);
+    const p = parseReceipt(lines, categoryNames);
+    updateDraft(rec.id, {
+      ...p.values, category: p.category, category_confidence: p.categoryConfidence, category_reason: p.categoryReason,
+      items: p.items, amount_candidates: p.amountCandidates, printed_values: p.values, original_values: { ...p.values, category: p.category },
+      status: 'review', review_reason: p.reason, error_message: null,
+      extraction: { engine: 'tesseract.js', ocr_confidence: ocr.pages[0]?.confidence, rotation: ocr.pages[0]?.rotation, uncertain_fields: p.uncertain, text: lines.map((l) => l.text).join('\n').slice(0, 20000) },
+    });
+    return { ok: true };
+  } catch (e) { return { ok: false, error: 'OCR: ' + (e?.message || e) }; }
+}
+
+// Legacy register rows (restored from v1.x backups) could be re-read from Storage. Rev3 does not allow the app to change their status back to review, so this is not offered for register rows.
+export async function retry(rec, categoryNames, opts = {}) {
+  if (rec.local) return retryDraft(rec, categoryNames, opts);
+  return { ok: false, error: 'LEGACY_RECORD' };
 }
 
 const sameText = (a, b) => String(a || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 export async function findPossibleDuplicate(m, prefs = {}) {
-  const rows = must(await supabase.from('wawa_receipts').select('id,receipt_no,merchant,receipt_date,total,invoice_no,status').neq('id', m.id).in('status', ['completed', 'verified', 'review']));
+  const rows = must(await supabase.from('wawa_receipts').select('id,receipt_no,merchant,receipt_date,total,invoice_no,status').neq('id', m.id || '00000000-0000-0000-0000-000000000000').in('status', ['confirmed', 'completed', 'verified', 'review']).is('deleted_at', null));
   const mm = sameText(m.merchant);
-  return rows.find((r) => {
-    const rm = sameText(r.merchant);
-    const merchantOk = !mm || !rm || mm.includes(rm) || rm.includes(mm);
-    if (prefs.inv !== false && m.invoice_no && r.invoice_no && sameText(m.invoice_no) === sameText(r.invoice_no) && merchantOk) return true;
-    return prefs.txn !== false && mm && rm && merchantOk && r.receipt_date === m.receipt_date && r.total !== null && Number(r.total) === Number(m.total);
-  }) || null;
+  const merchantOk = (r) => { const rm = sameText(r.merchant); return !mm || !rm || mm.includes(rm) || rm.includes(mm); };
+  if (prefs.inv !== false && m.invoice_no) {
+    const byInv = rows.find((r) => r.invoice_no && sameText(r.invoice_no) === sameText(m.invoice_no) && merchantOk(r));
+    if (byInv) return byInv;
+  }
+  if (prefs.txn === false) return null;
+  return rows.find((r) => mm && sameText(r.merchant) && merchantOk(r) && r.receipt_date === m.receipt_date && r.total !== null && Number(r.total) === Number(m.total)
+    && !(m.invoice_no && r.invoice_no && sameText(m.invoice_no) !== sameText(r.invoice_no))) || null;
 }
 
 function normalize(k, v) {
@@ -116,9 +146,8 @@ function normalize(k, v) {
   return v;
 }
 
-// Save edits. confirm=true is the user's "Confirm and save" from the review form.
-// sources lets the form say where a value came from (e.g. user picked the handwritten value).
-export async function saveReceipt(rec, draft, { confirm = false, prefs = {}, sources: picked = {}, handwritten } = {}) {
+// Work out the field changes from the form. Returns the changed values and the new field sources.
+function diff(rec, draft, picked) {
   const changes = {};
   const sources = { ...(rec.field_sources || {}) };
   for (const k of EDIT_FIELDS) {
@@ -128,61 +157,130 @@ export async function saveReceipt(rec, draft, { confirm = false, prefs = {}, sou
     if (String(nv ?? '') !== String(ov ?? '')) { changes[k] = nv; sources[k] = picked[k] || 'corrected'; }
     else if (picked[k]) sources[k] = picked[k];
   }
-  const merged = { ...rec, ...changes };
-  let status = rec.status, reason = rec.review_reason, dupOf = rec.duplicate_of;
+  return { changes, sources };
+}
+
+// What blocks a confirmation (same rules as the rev3 insert trigger).
+function missingFor(m) {
+  if (!m.receipt_date) return 'date_missing';
+  if (!m.merchant) return 'merchant_missing';
+  if (m.total === null || m.total === undefined) return 'total_unclear';
+  if (Number(m.total) < 0) return 'amounts_mismatch';
+  if (!isApproved(m.category)) return 'cat_uncertain';
+  return null;
+}
+
+// Save edits. confirm=true is the user's "Confirm and save".
+//   Draft (local): edits stay on this device. Only a confirmed record is inserted into Supabase, with status "confirmed".
+//   Register row: edits are updated in place; the status does not change.
+// Returns the saved record, plus: saved (inserted), held (not confirmed yet), needsDecision (possible duplicate, user must choose).
+export async function saveReceipt(rec, draft, { confirm = false, prefs = {}, sources: picked = {}, handwritten, force = false } = {}) {
+  const { changes, sources } = diff(rec, draft, picked);
+  const hv = handwritten === undefined ? {} : (() => {
+    const v = Object.fromEntries(Object.entries(handwritten || {}).map(([k, x]) => [k, normalize(k, x)]).filter(([, x]) => x !== null && x !== undefined));
+    return { handwritten_values: Object.keys(v).length ? v : null, has_handwriting: Object.keys(v).length > 0 };
+  })();
+
+  if (rec.local) return saveDraft(rec, { changes, sources, hv, confirm, prefs, force });
+
+  // Register row (confirmed, or legacy). The status is never changed here.
+  const upd = { ...changes, field_sources: sources, ...hv };
   if (confirm) {
-    status = 'verified'; reason = null; dupOf = null;
-    if (!merged.receipt_date) { status = 'review'; reason = 'date_missing'; }
+    const merged = { ...rec, ...changes };
+    const why = missingFor(merged);
+    if (why) throw new Error(why);
     const dup = await findPossibleDuplicate(merged, prefs);
-    if (dup) { status = 'review'; reason = 'possible_dup'; dupOf = dup.id; }
+    if (dup && !force) return { ...rec, needsDecision: true, reason: 'possible_dup', duplicate_of: dup.id };
+    if (!COUNTED(rec.status)) upd.status = 'confirmed';
+    upd.review_reason = null;
   }
-  let file_path = rec.file_path;
-  const shouldFile = confirm || !isPending(rec.file_path);
-  const target = pathFor(merged);
-  if (shouldFile && target !== rec.file_path) {
-    must(await supabase.storage.from(BUCKET).move(rec.file_path, target));
-    file_path = target;
+  return must(await supabase.from('wawa_receipts').update(upd).eq('id', rec.id).select().single());
+}
+
+async function saveDraft(rec, { changes, sources, hv, confirm, prefs, force }) {
+  const merged = { ...rec, ...changes };
+  const base = { ...changes, field_sources: sources, ...hv };
+  if (!confirm) return updateDraft(rec.id, base);
+
+  const why = missingFor(merged);
+  if (why) return { ...updateDraft(rec.id, { ...base, status: 'review', review_reason: why, duplicate_of: null }), held: true, reason: why };
+
+  if (!force) {
+    const dup = await findPossibleDuplicate(merged, prefs);
+    if (dup) return { ...updateDraft(rec.id, { ...base, status: 'review', review_reason: 'possible_dup', duplicate_of: dup.id }), needsDecision: true, reason: 'possible_dup' };
   }
-  const upd = { ...changes, field_sources: sources, status, review_reason: reason, duplicate_of: dupOf, file_path };
-  if (confirm) upd.conflicts = [];
-  if (handwritten !== undefined) {
-    const hv = Object.fromEntries(Object.entries(handwritten || {}).map(([k, v]) => [k, normalize(k, v)]).filter(([, v]) => v !== null && v !== undefined));
-    upd.handwritten_values = Object.keys(hv).length ? hv : null;
-    upd.has_handwriting = Object.keys(hv).length > 0;
-  }
-  const { data, error } = await supabase.from('wawa_receipts').update(upd).eq('id', rec.id).select().single();
+
+  // Insert the confirmed record. Only the columns that rev3 allows the app to write are sent.
+  const row = {
+    folder: merged.folder, status: 'confirmed', review_reason: null,
+    receipt_date: merged.receipt_date, invoice_no: merged.invoice_no ?? null, category: merged.category, merchant: merged.merchant,
+    description: merged.description ?? null, notes: merged.notes ?? null, total: merged.total, payment_method: merged.payment_method ?? null,
+    subtotal: merged.subtotal ?? null, tax: merged.tax ?? null, discount: merged.discount ?? null, currency: 'MYR', project: merged.project ?? null,
+    confidence: merged.confidence ?? null, category_confidence: merged.category_confidence ?? null, category_reason: merged.category_reason ?? null,
+    items: merged.items || [], amount_candidates: merged.amount_candidates || [], field_sources: merged.field_sources || {},
+    original_values: merged.original_values || {}, printed_values: merged.printed_values ?? null,
+    handwritten_values: merged.handwritten_values ?? null, conflicts: [], has_handwriting: !!merged.has_handwriting,
+    extraction: { engine: merged.extraction?.engine, source: merged.extraction?.source, ocr_confidence: merged.extraction?.ocr_confidence, rotation: merged.extraction?.rotation, uncertain_fields: merged.extraction?.uncertain_fields || [], split: merged.extraction?.split ?? null, page_count: merged.extraction?.page_count ?? null },
+    source_name: merged.source_name, source_hash: merged.source_hash, source_pages: merged.source_pages, source_segment: merged.source_segment || 1,
+    file_mime: merged.file_mime ?? null, file_size: merged.file_size ?? null, duplicate_of: null, error_message: null,
+  };
+  const { data, error } = await supabase.from('wawa_receipts').insert(row).select().single();
   if (error) {
-    if (file_path !== rec.file_path) await supabase.storage.from(BUCKET).move(file_path, rec.file_path);
+    if (error.code === '23505') throw new Error('DUPLICATE_SOURCE');   // this receipt segment is in the register or in Recently Deleted
     throw error;
   }
-  if (Object.keys(changes).length) await logActivity(rec, 'corrected', Object.keys(changes).join(', '));
-  if (file_path !== rec.file_path) await logActivity(rec, 'refiled', file_path);
-  if (confirm) await logActivity(rec, status === 'verified' ? 'confirmed' : 'flagged', reason || '');
-  return data;
+
+  // OCR text goes to its own table, with a SHA-256 hash that rev3 checks.
+  let textError = null;
+  const text = merged.extraction?.text;
+  if (text) {
+    try {
+      const { error: tErr } = await supabase.from('wawa_receipt_text').insert({ receipt_id: data.id, ocr_text: text, text_hash: await sha256Text(text) });
+      if (tErr) throw tErr;
+    } catch (e) { textError = e.message || String(e); }
+  }
+
+  await removeDraft(rec.id);
+  return { ...data, saved: true, textError };
+}
+
+// Confirm several drafts. Only the drafts passed in are considered.
+// Drafts with missing fields or a possible duplicate stay as drafts, with the reason shown.
+export async function confirmMany(recs, prefs = {}) {
+  let ok = 0, held = 0; const errors = [];
+  for (const r of recs) {
+    try {
+      const out = await saveReceipt(r, Object.fromEntries(EDIT_FIELDS.map((k) => [k, r[k] ?? ''])), { confirm: true, prefs });
+      if (out.saved) ok++; else held++;
+    } catch (e) { held++; errors.push(e.message || String(e)); }
+  }
+  return { ok, held, errors };
+}
+
+export async function discardMany(recs) {
+  let n = 0;
+  for (const r of recs) { await deleteReceipt(r); n++; }
+  return n;
 }
 
 export async function moveFolder(rec, to) {
-  const target = isPending(rec.file_path) ? rec.file_path.replace(/^[A-Z]+\//, to + '/') : pathFor(rec, to);
-  must(await supabase.storage.from(BUCKET).move(rec.file_path, target));
-  let ai = rec.ai_file_path;
-  if (ai) { const nai = ai.replace(/^[A-Z]+\//, to + '/'); const r = await supabase.storage.from(BUCKET).move(ai, nai); ai = r.error ? ai : nai; }
-  const data = must(await supabase.from('wawa_receipts').update({ folder: to, file_path: target, ai_file_path: ai }).eq('id', rec.id).select().single());
-  await logActivity(rec, 'moved', `${rec.file_path} → ${target}`);
-  return data;
+  if (rec.local) return updateDraft(rec.id, { folder: to });
+  let file_path = rec.file_path || null;
+  if (file_path) { const target = file_path.replace(/^[A-Z]+\//, to + '/'); const r = await supabase.storage.from(BUCKET).move(file_path, target); if (!r.error) file_path = target; }
+  return must(await supabase.from('wawa_receipts').update({ folder: to, file_path }).eq('id', rec.id).select().single());
 }
 
-export async function markDuplicate(rec, ofNo) {
-  must(await supabase.from('wawa_receipts').update({ status: 'duplicate', review_reason: null }).eq('id', rec.id));
-  await logActivity(rec, 'dup', ofNo || '');
-}
+// "Keep as separate": the user decided this is NOT a duplicate. Confirm it without the duplicate check.
 export async function confirmSeparate(rec) {
-  must(await supabase.from('wawa_receipts').update({ status: 'verified', review_reason: null, duplicate_of: null }).eq('id', rec.id));
-  await logActivity(rec, 'sep');
+  if (rec.local) return saveReceipt(rec, Object.fromEntries(EDIT_FIELDS.map((k) => [k, rec[k] ?? ''])), { confirm: true, force: true });
+  return must(await supabase.from('wawa_receipts').update({ review_reason: null, duplicate_of: null }).eq('id', rec.id).select().single());
 }
+
+// Delete. A draft is removed from this device only. A register row is soft-deleted (rev3 wawa_soft_delete), which can be restored.
 export async function deleteReceipt(rec) {
-  must(await supabase.storage.from(BUCKET).remove([rec.file_path, rec.ai_file_path].filter(Boolean)));
-  must(await supabase.from('wawa_receipts').delete().eq('id', rec.id));
-  await logActivity({ id: null, receipt_no: rec.receipt_no }, 'deleted', rec.file_name);
+  if (rec.local) { await removeDraft(rec.id); return; }
+  const n = must(await supabase.rpc('wawa_soft_delete', { p_ids: [rec.id], p_reason: null }));
+  if (!n) throw new Error('NOT_DELETED');
 }
 
 export async function fetchAll(table, select = '*', order = 'created_at', ascending = false) {
@@ -194,7 +292,10 @@ export async function fetchAll(table, select = '*', order = 'created_at', ascend
   }
   return out;
 }
-export const listReceipts = () => fetchAll('wawa_receipts');
+// Every register row, including Recently Deleted ones. The caller splits them (see App.jsx).
+export const listAllReceipts = () => fetchAll('wawa_receipts');
+// Soft-deleted rows are left out of the register and all totals.
+export const listReceipts = async () => (await listAllReceipts()).filter((r) => !r.deleted_at);
 export const listCategories = () => fetchAll('wawa_categories', '*', 'sort', true);
 export async function getSettings() {
   const rows = must(await supabase.from('wawa_settings').select('*'));
@@ -203,20 +304,15 @@ export async function getSettings() {
 export async function setSetting(key, value) {
   must(await supabase.from('wawa_settings').upsert({ key, value, updated_at: new Date().toISOString() }));
 }
-export const lineItems = async (id) => must(await supabase.from('wawa_line_items').select('*').eq('receipt_id', id).order('position'));
-export const activityFor = async (id) => must(await supabase.from('wawa_activity').select('*').eq('receipt_id', id).order('created_at', { ascending: false }));
+export const lineItems = async (id) => (isDraftId(id) ? [] : must(await supabase.from('wawa_line_items').select('*').eq('receipt_id', id).order('position')));
+export const activityFor = async (id) => (isDraftId(id) ? [] : must(await supabase.from('wawa_activity').select('*').eq('receipt_id', id).order('created_at', { ascending: false })));
 export const recentActivity = async () => must(await supabase.from('wawa_activity').select('*').order('created_at', { ascending: false }).limit(12));
 
-export async function addCategory(name) {
-  const max = must(await supabase.from('wawa_categories').select('sort').neq('name', 'Uncategorized').order('sort', { ascending: false }).limit(1));
-  must(await supabase.from('wawa_categories').insert({ name, sort: (max[0]?.sort || 0) + 1 }));
-}
-export async function updateCategory(cat, name, note) {
-  must(await supabase.from('wawa_categories').update({ name, note }).eq('id', cat.id));
-  if (name !== cat.name) must(await supabase.from('wawa_receipts').update({ category: name }).eq('category', cat.name));
-}
+// Categories are a fixed approved list (format.js CATEGORIES, seeded by migration 0003). No add/rename/delete.
 
 export async function signedUrl(path) {
+  if (!path) return null;
   const { data } = await supabase.storage.from(BUCKET).createSignedUrl(path, 3600);
   return data?.signedUrl || null;
 }
+

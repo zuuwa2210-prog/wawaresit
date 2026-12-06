@@ -2,11 +2,16 @@
   command = "npm run build"
   publish = "dist"
 
+[build.environment]
+  NODE_VERSION = "20"
+
+# Single-page app: every path goes to index.html
 [[redirects]]
   from = "/*"
   to = "/index.html"
   status = 200
 
+# The service worker must always be fetched fresh
 [[headers]]
   for = "/sw.js"
   [headers.values]

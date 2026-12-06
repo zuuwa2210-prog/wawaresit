@@ -1,3 +1,4 @@
+import { isLegacyCat } from './format';
 export const EMPTY_FILTERS = { q: '', month: '', from: '', to: '', cat: '', status: '', pay: '', project: '', merchant: '', folder: '', sortKey: 'date', sortDir: -1, view: 'cards', page: 30 };
 
 export function applyFilters(rows, f) {
@@ -7,7 +8,9 @@ export function applyFilters(rows, f) {
     if (f.month && !(r.receipt_date || '').startsWith(f.month)) return false;
     if (f.from && (!r.receipt_date || r.receipt_date < f.from)) return false;
     if (f.to && (!r.receipt_date || r.receipt_date > f.to)) return false;
-    if (f.cat && r.category !== f.cat) return false;
+    if (f.cat === '__legacy') { if (!isLegacyCat(r.category)) return false; }
+    else if (f.cat === '__none') { if (r.category) return false; }
+    else if (f.cat && r.category !== f.cat) return false;
     if (f.status && r.status !== f.status) return false;
     if (f.pay && r.payment_method !== f.pay) return false;
     if (f.merchant && r.merchant !== f.merchant) return false;

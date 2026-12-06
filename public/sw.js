@@ -1,6 +1,6 @@
 // Wawa Receipt Vault service worker: caches the app shell only.
 // Receipt data and files always come live from Supabase (never cached here).
-const CACHE = 'wawa-shell-v2'; // bump when icons/shell change so old icons are dropped
+const CACHE = 'wawa-shell-v3'; // bump when icons/shell change so old icons are dropped
 const SHELL = ['/', '/index.html', '/manifest.webmanifest', '/icons/icon-192.png?v=2', '/icons/icon-512.png?v=2', '/icons/apple-touch-icon.png?v=2', '/icons/icon-maskable-512.png?v=2',
   '/wawa/neutral.jpg', '/wawa/happy.jpg', '/wawa/tired.jpg', '/wawa/stressed.jpg', '/wawa/confused.jpg'];
 
