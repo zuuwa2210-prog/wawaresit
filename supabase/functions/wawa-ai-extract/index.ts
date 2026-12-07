@@ -152,6 +152,8 @@ export interface Deps {
   // Verifies the Supabase JWT with the user's own client and checks wawa_is_member().
   // Returns null when the token is missing or invalid.
   userContext(authHeader: string): Promise<{ userId: string; isMember: boolean } | null>;
+  // Reads ai_enabled and ai_daily_limit from wawa_settings on EVERY request (no cache).
+  readSettings(): Promise<{ enabled: boolean; limit: number | null }>;
   // Calls wawa_ai_begin(p_user, p_text_hash, p_force=false) with the service key.
   begin(userId: string, textHash: string): Promise<BeginResult>;
   // Calls wawa_ai_finish with the named arguments. May throw; the caller will log and continue.
@@ -480,7 +482,14 @@ export async function handle(req: Request, deps: Deps): Promise<Response> {
   // 3. Key must be configured before a daily slot is reserved, so a config error never costs a slot.
   if (!deps.mireldConfigured) return errorResponse(503, 'AI_NOT_CONFIGURED', 'AI is not configured on the server.', origin);
 
-  // 4. Atomic reservation through wawa_ai_begin (daily limit, duplicate content, on/off switch).
+  // 4a. Read the current switch and limit. They are checked here so the message matches the real cause.
+  let st: { enabled: boolean; limit: number | null };
+  try { st = await deps.readSettings(); }
+  catch { return errorResponse(500, 'INTERNAL', 'Could not read AI settings.', origin); }
+  if (!st.enabled) return errorResponse(403, 'AI_DISABLED', 'AI is switched off. Enter the details manually.', origin);
+  if (st.limit === null) return errorResponse(403, 'AI_LIMIT_NOT_SET', 'The AI daily limit is not set yet. Ask the admin to set ai_daily_limit.', origin);
+
+  // 4b. Atomic reservation through wawa_ai_begin (daily limit, duplicate content, on/off switch).
   const hash = await sha256Hex(imageMode ? images.map((i) => i.data).join('|') : text);
   let begin: BeginResult;
   try { begin = await deps.begin(ctx.userId, hash); }
@@ -606,6 +615,17 @@ Deno.serve((req) => handle(req, {
     const { data: isMember, error: mErr } = await user.rpc('wawa_is_member');
     if (mErr) throw new Error('MEMBER_CHECK');
     return { userId: data.user.id, isMember: isMember === true };
+  },
+
+  async readSettings() {
+    const { data, error } = await service.from('wawa_settings').select('key,value').in('key', ['ai_enabled', 'ai_daily_limit']);
+    if (error) throw new Error('SETTINGS_READ');
+    const map = new Map<string, unknown>((data || []).map((r: { key: string; value: unknown }) => [r.key, r.value]));
+    const lim = map.get('ai_daily_limit');
+    return {
+      enabled: map.get('ai_enabled') === true,
+      limit: typeof lim === 'number' && Number.isInteger(lim) && lim >= 1 ? lim : null,
+    };
   },
 
   async begin(userId: string, textHash: string) {

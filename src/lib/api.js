@@ -366,8 +366,10 @@ export async function getSettings() {
   const rows = must(await supabase.from('wawa_settings').select('*'));
   return Object.fromEntries(rows.map((r) => [r.key, r.value]));
 }
+// Settings are written only through the Rev3 RPC wawa_set_setting, which checks the signed-in member and validates the value.
+// Direct table writes are not granted to the app (wawa_settings is read-only for authenticated users).
 export async function setSetting(key, value) {
-  must(await supabase.from('wawa_settings').upsert({ key, value, updated_at: new Date().toISOString() }));
+  must(await supabase.rpc('wawa_set_setting', { p_key: key, p_value: value }));
 }
 export const lineItems = async (id) => (isDraftId(id) ? [] : must(await supabase.from('wawa_line_items').select('*').eq('receipt_id', id).order('position')));
 export const activityFor = async (id) => (isDraftId(id) ? [] : must(await supabase.from('wawa_activity').select('*').eq('receipt_id', id).order('created_at', { ascending: false })));

@@ -40,6 +40,7 @@ export default function Detail({ app, id }) {
   const catNames = CAT_NAMES;
   const [viewer, setViewer] = useState(false);
   const [ai, setAi] = useState(null);   // { status: 'loading'|'ready'|'error', suggestion, uncertain, code }
+  const [creditPopup, setCreditPopup] = useState(false);
 
   const reviewing = rec?.status === 'review';
   useEffect(() => { if (rec) { setDraft(draftOf(rec)); setEditing(rec.status === 'review'); setChoice({}); setPicked({}); setHand(rec.handwritten_values || {}); setShowHand(!!rec.has_handwriting); } }, [rec?.id, rec?.updated_at]);
@@ -83,6 +84,7 @@ export default function Detail({ app, id }) {
   async function askAi() {
     setAi({ status: 'loading' });
     const r = await suggestFromOcr(rec.extraction?.text || '');
+    if (r.code === 'CREDITS_EXHAUSTED') setCreditPopup(true);
     setAi(r.ok ? { status: 'ready', suggestion: r.suggestion, uncertain: r.uncertain } : { status: 'error', code: errorKey(r.code) });
   }
   const useAiField = (k) => { const n = applyField(draft, picked, ai.suggestion, k); setDraft(n.draft); setPicked(n.picked); setErr(''); };
@@ -240,6 +242,7 @@ export default function Detail({ app, id }) {
             <button className="btn btn-secondary" style={{ fontSize: 13 }} disabled={!rec.extraction?.text || ai?.status === 'loading' || busy} onClick={askAi}>✨ {ai?.status === 'loading' ? t.aiLoading : t.aiAsk}</button>
             {!rec.extraction?.text && <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>{t.aiNoOcr}</div>}
             {ai?.status === 'error' && <div role="alert" style={{ fontSize: 13, color: 'var(--err)', marginTop: 8 }}>{t['aiErr_' + ai.code] || t.aiErr_OTHER}</div>}
+            {creditPopup && <Dialog title={t.creditTitle} body={t.creditBody} wawa={<Wawa mood="stressed" size={56} />} actions={<button className="btn btn-primary" onClick={() => setCreditPopup(false)}>OK</button>} />}
             {ai?.status === 'ready' && <div style={{ marginTop: 10 }}>
               <div style={{ fontWeight: 600, fontSize: 13 }}>{t.aiTitle}</div>
               <div className="muted" style={{ fontSize: 12, margin: '2px 0 8px' }}>{t.aiNote}</div>

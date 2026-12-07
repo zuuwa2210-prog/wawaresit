@@ -289,6 +289,19 @@ function Settings({ app }) {
           <div key={l} style={{ display: 'flex', gap: 12, alignItems: 'center' }}><span style={{ flex: 1, fontSize: 14 }}>{l}<span className="muted" style={{ display: 'block', fontSize: 11 }}>{s}</span></span><Toggle on={on} disabled={!key} onChange={(v) => key && save(key, v)} /></div>
         ))}
       </div>
+      <div className="pad" style={{ borderBottom: '2px solid var(--color-divider)', display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <h6 style={{ margin: '4px 0 0' }}>{t.aiSetTitle}</h6>
+        <div style={{ fontSize: 13 }}>{settings.ai_enabled === true ? t.aiStatusOn : t.aiStatusOff}</div>
+        <div className="field"><label>{t.aiLimitLabel}</label>
+          <input className="input" type="number" inputMode="numeric" min="1" max="100000" step="1" key={String(settings.ai_daily_limit)} defaultValue={settings.ai_daily_limit ?? ''}
+            onBlur={(e) => {
+              const v = Number(e.target.value);
+              if (Number.isInteger(v) && v >= 1 && v <= 100000 && v !== settings.ai_daily_limit) save('ai_daily_limit', v);
+              else e.target.value = settings.ai_daily_limit ?? '';   // never send an empty or invalid value (empty would switch AI off)
+            }} />
+        </div>
+        <p className="muted" style={{ margin: 0, fontSize: 12 }}>{t.aiLimitSub}</p>
+      </div>
       <div style={{ padding: '16px 20px 6px' }}><h6 className="t">{t.history}</h6></div>
       {hist.map((l) => <div key={l.id} style={{ display: 'grid', gridTemplateColumns: '92px minmax(0,1fr)', gap: 10, padding: '7px 20px', fontSize: 12, borderBottom: '1px solid var(--color-divider)' }}><span className="muted">{fmtTime(l.created_at, lang)}</span><span style={{ overflowWrap: 'anywhere' }}><b>{l.receipt_no}</b> {fill(t.log[l.action] || l.action, { v: l.action === 'flagged' ? (t.kinds[l.detail] || l.detail) : l.detail })}</span></div>)}
       <div className="pad" style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>

@@ -105,6 +105,7 @@ function deps(over = {}) {
   const d = {
     allowedOrigin: ORIGIN,
     mireldConfigured: true,
+    readSettings: async () => ({ enabled: true, limit: 100000 }),
     userContext: async () => ({ userId: 'u1', isMember: true }),
     begin: async () => { calls.begin++; return { allowed: true, usage_id: 7, model: 'mercury-3', remaining: 49 }; },
     finish: async (a) => { calls.finish.push(a); },
@@ -183,6 +184,28 @@ await (async () => {
     assert.equal(m.isCreditError(403, '{"error":"insufficient credits"}'), true);
     assert.equal(m.isCreditError(403, 'forbidden'), false);
     assert.equal(m.isCreditError(429, 'too many requests'), false);
+  });
+
+  await run('ai_enabled true but no daily limit: AI_LIMIT_NOT_SET, and no slot or Mireld call', async () => {
+    const { d, calls } = deps({ readSettings: async () => ({ enabled: true, limit: null }) });
+    const body = await (await m.handle(post({ images: [jpegPage] }), d)).json();
+    assert.equal(body.error, 'AI_LIMIT_NOT_SET');
+    assert.equal(calls.begin, 0);
+    assert.equal(calls.mireld.length, 0);
+  });
+
+  await run('ai_enabled false: AI_DISABLED from the fresh setting, not from a cached value', async () => {
+    const { d, calls } = deps({ readSettings: async () => ({ enabled: false, limit: 100000 }) });
+    const body = await (await m.handle(post({ ocr_text: 'SHELL 04/12/2026 TOTAL 50.00 CARD' }), d)).json();
+    assert.equal(body.error, 'AI_DISABLED');
+    assert.equal(calls.begin, 0);
+  });
+
+  await run('settings read fails: INTERNAL, no Mireld call', async () => {
+    const { d, calls } = deps({ readSettings: async () => { throw new Error('x'); } });
+    const res = await m.handle(post({ images: [jpegPage] }), d);
+    assert.equal(res.status, 500);
+    assert.equal(calls.mireld.length, 0);
   });
 
   await run('no Bearer token: UNAUTHORIZED and no Mireld call', async () => {

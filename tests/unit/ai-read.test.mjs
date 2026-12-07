@@ -34,8 +34,11 @@ globalThis.indexedDB = {
 const calls = { invoke: [], writes: 0 };
 const fakeSession = { auth: { getSession: async () => ({ data: { session: { access_token: 'x' } } }) } };
 let invokeReply = null;
+const rpcCalls = [];
+let rpcReply = async () => ({ data: null, error: null });
 globalThis.__sb = {
   ...fakeSession,
+  rpc: async (fn, args) => { rpcCalls.push({ fn, args }); return rpcReply(); },
   functions: { invoke: async (name, opts) => { calls.invoke.push({ name, body: opts.body }); return invokeReply(); } },
   // Reads (the duplicate check) return no rows. Any write is counted so a test can prove nothing reached Supabase.
   from() {
@@ -155,6 +158,20 @@ await run('the server refusing an unreadable reply shows as a fallback, not a cr
   invokeReply = async () => ({ data: { ok: true, receipts: [] }, error: null });
   const res = await api.processFile(file('h.jpg'), 'ANIS', 20, CATS, [], { aiImages: true });
   assert.equal(res.aiFallback, 'AI_NO_RECEIPT');
+});
+
+await run('setSetting uses the Rev3 RPC wawa_set_setting and makes no table write', async () => {
+  rpcCalls.length = 0;
+  const before = calls.writes;
+  await api.setSetting('ai_daily_limit', 100000);
+  assert.deepEqual(rpcCalls[0], { fn: 'wawa_set_setting', args: { p_key: 'ai_daily_limit', p_value: 100000 } });
+  assert.equal(calls.writes, before);
+});
+
+await run('setSetting shows the RPC refusal instead of hiding it', async () => {
+  rpcReply = async () => ({ data: null, error: { message: 'WAWA_NOT_ALLOWED' } });
+  await assert.rejects(() => api.setSetting('ai_daily_limit', 100000), (e) => e.message === 'WAWA_NOT_ALLOWED');
+  rpcReply = async () => ({ data: null, error: null });
 });
 
 console.log(`\n${passed} AI upload checks run.`);

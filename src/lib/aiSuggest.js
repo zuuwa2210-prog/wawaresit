@@ -5,7 +5,7 @@ export const AI_FIELDS = ['receipt_date', 'invoice_no', 'category', 'merchant', 
 
 // Error codes the Edge Function can return, plus client-side codes. Anything else shows a generic message.
 const KNOWN_CODES = [
-  'AI_DISABLED', 'UNAUTHORIZED', 'FORBIDDEN', 'DAILY_LIMIT_REACHED', 'RATE_LIMITED', 'DUPLICATE_TEXT',
+  'AI_DISABLED', 'AI_LIMIT_NOT_SET', 'UNAUTHORIZED', 'FORBIDDEN', 'DAILY_LIMIT_REACHED', 'RATE_LIMITED', 'DUPLICATE_TEXT',
   'AI_INVALID_RESPONSE', 'MIRELD_TIMEOUT', 'MIRELD_UNAVAILABLE', 'AI_NOT_CONFIGURED', 'NETWORK',
   'NOT_CONFIGURED', 'TEXT_TOO_SHORT', 'TEXT_TOO_LONG', 'INTERNAL', 'CREDITS_EXHAUSTED',
 ];
