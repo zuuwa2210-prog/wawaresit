@@ -3,13 +3,23 @@ import Wawa from '../components/Wawa';
 import { Icon, Dialog, Header } from '../components/ui';
 import { processFile, fileKind, vendorHistory } from '../lib/api';
 import { fill, FOLDERS, CAT_NAMES } from '../lib/format';
+import { errorKey } from '../lib/aiSuggest';
 
 let seq = 0;
 const STEP = { queued: 0, reading: 1 };
 const ERR = ['failed', 'bad', 'big', 'empty'];
+// The user's choice to let Mireld AI read receipt pages. Stored on this device only.
+const CONSENT_KEY = 'wawa.aiImageConsent.v1';
+// Why AI was not used, shown on the job card. Codes not listed here use the shared AI error text.
+const FALLBACK_KEY = { TOO_MANY_PAGES: 'aiFbPages', TOO_LARGE: 'aiFbLarge', RENDER_FAILED: 'aiFbRender', PDF_UNREADABLE: 'aiFbRender', UNSUPPORTED_TYPE: 'aiFbRender', AI_NO_RECEIPT: 'aiFbNone' };
 
 export default function Upload({ app }) {
   const { t, settings, categories, receipts } = app;
+  // On by default (Mireld is the primary reader). Off only when the user has switched it off on this device.
+  const [aiOn, setAiOn] = useState(() => { try { return localStorage.getItem(CONSENT_KEY) !== 'no'; } catch { return true; } });
+  const toggleAi = (on) => { setAiOn(on); try { localStorage.setItem(CONSENT_KEY, on ? 'yes' : 'no'); } catch { /* storage blocked: keep the choice for this visit only */ } };
+  const [creditPopup, setCreditPopup] = useState(false);
+  const fallbackText = (code) => t[FALLBACK_KEY[code]] || t['aiErr_' + errorKey(code)] || t.aiErr_OTHER;
   const catNames = CAT_NAMES;
   const limitMb = Number(settings.upload_limit_mb || 20);
   const [folder, setFolder] = useState(null);
@@ -36,6 +46,7 @@ export default function Upload({ app }) {
       const res = await processFile(file, dest, limitMb, catNames, vendorHistory(receipts), { ...opts, onProgress: (p) => upd(key, { prog: p }) });
       const keep = res.failedPages?.length ? file : null; // keep the file in memory only while a retry is possible
       upd(key, { done: true, stage: res.outcome, res, file: keep, dest, dupId: res.existing?.id, dupNo: res.existing?.receipt_no, dupDeleted: !!res.existing?.deleted, error: res.error });
+      if (res.aiFallback === 'CREDITS_EXHAUSTED') setCreditPopup(true);
       if (res.saved?.length) app.notify(fill(t.upFound, { n: res.saved.length }), res.saved.every((x) => x.reason === 'confirm') ? 'happy' : 'confused');
     } catch (e) {
       upd(key, { done: true, stage: 'failed', error: e.message || String(e), file, dest });
@@ -49,7 +60,7 @@ export default function Upload({ app }) {
     setJobs((js) => [...items.map((s) => ({ key: s.key, name: s.name, ext: s.ext, stage: 'queued', done: false })), ...js]);
     for (const s of items) {
       if (s.img) URL.revokeObjectURL(s.img);
-      await runOne(s.key, s.file, dest, { rotation: s.rot });
+      await runOne(s.key, s.file, dest, { rotation: s.rot, aiImages: aiOn });
     }
   }
   const retryJob = (j, rot) => runOne(j.key, j.file, j.dest, { force: true, onlyPages: j.res?.failedPages?.length && !rot ? j.res.failedPages : null, rotation: rot ?? null });
@@ -94,6 +105,14 @@ export default function Upload({ app }) {
         <button className="btn btn-secondary btn-wide" style={{ marginTop: 8, padding: '14px 16px' }} onClick={() => camRef.current?.click()}><Icon.camera />{t.camera}</button>
         <div className="muted" style={{ marginTop: 8 }}>{fill(t.fileRules, { mb: limitMb })}</div>
         <div style={{ marginTop: 10, padding: '8px 10px', background: 'var(--butter)', fontSize: 12 }}>{t.privacyNote}</div>
+        <label style={{ display: 'flex', gap: 10, alignItems: 'flex-start', marginTop: 10, padding: '10px', border: '2px solid var(--color-divider)', cursor: 'pointer' }}>
+          <input type="checkbox" checked={aiOn} onChange={(e) => toggleAi(e.target.checked)} style={{ marginTop: 3, width: 18, height: 18 }} />
+          <span style={{ fontSize: 13 }}>
+            <b style={{ display: 'block' }}>{t.aiConsentTitle}</b>
+            {aiOn ? t.aiConsentOn : t.aiConsentOff}
+            <span className="muted" style={{ display: 'block', marginTop: 4 }}>{t.aiConsentBody}</span>
+          </span>
+        </label>
       </div>
       {staged.length > 0 && (
         <>
@@ -120,7 +139,7 @@ export default function Upload({ app }) {
             const r = j.res;
             const step = j.done ? 2 : STEP[j.stage] ?? 0;
             const p = j.prog;
-            const progText = !p ? t.stages.reading : (p.pages > 1 ? fill(t.pageProg, { p: p.page, n: p.pages }) + ' · ' : '') + (p.phase === 'download' ? fill(t.stages.download, { p: p.pct }) : p.phase === 'orient' ? t.stages.orient : p.phase === 'enhance' ? t.stages.enhance : fill(t.stages.readPct, { p: p.pct ?? 0 }));
+            const progText = !p ? t.stages.reading : p.phase === 'ai-prepare' ? t.aiPrepare : p.phase === 'ai-send' ? t.aiSend : (p.pages > 1 ? fill(t.pageProg, { p: p.page, n: p.pages }) + ' · ' : '') + (p.phase === 'download' ? fill(t.stages.download, { p: p.pct }) : p.phase === 'orient' ? t.stages.orient : p.phase === 'enhance' ? t.stages.enhance : fill(t.stages.readPct, { p: p.pct ?? 0 }));
             const text = !j.done ? (j.stage === 'queued' ? t.stages.queued : progText)
               : j.stage === 'dup' ? fill(j.dupDeleted ? t.stages.dupDeleted : t.stages.dup, { id: j.dupNo }) : j.stage === 'big' ? fill(t.stages.big, { mb: limitMb }) : j.stage === 'bad' ? t.stages.bad
               : j.error === 'PDF_UNREADABLE' ? t.stages.pdfBad : j.stage === 'empty' ? t.stages.empty : j.stage === 'failed' && !r?.pageCount ? fill(t.stages.failed, { e: j.error || '' }) : '';
@@ -131,6 +150,8 @@ export default function Upload({ app }) {
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div className="ell" style={{ fontSize: 13, fontWeight: 600 }}>{j.name}</div>
                   {text && <div style={{ fontSize: 12, marginTop: 2, color: err ? 'var(--err)' : 'var(--color-neutral-700)' }}>{text}</div>}
+                  {j.done && r?.engine === 'mireld' && r.saved?.length > 0 && <div style={{ fontSize: 12, marginTop: 2, color: 'var(--color-accent-700)' }}>{t.readByAi}</div>}
+                  {j.done && r?.aiFallback && <div style={{ fontSize: 12, marginTop: 2, color: '#7A5B00' }}>{fill(t.aiFellBack, { r: fallbackText(r.aiFallback) })}</div>}
                   {j.done && r?.pageCount > 0 && <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(118px, 1fr))', gap: 4, marginTop: 6, fontSize: 12 }}>
                     <span>{fill(t.sumPages, { n: r.pageCount })}</span><span>{fill(t.sumFound, { n: r.saved.length })}</span>
                     <span style={{ color: 'var(--color-accent-700)' }}>{fill(t.sumOk, { n: okN })}</span><span style={{ color: '#7A5B00' }}>{fill(t.sumCheck, { n: r.saved.length - okN })}</span>
@@ -162,6 +183,10 @@ export default function Upload({ app }) {
             <button className="btn btn-primary" style={{ padding: 14 }} onClick={() => { setStaged((s) => [...s, capture]); setCapture(null); }}>{t.usePhoto}</button>
           </div>
         </div>
+      )}
+      {creditPopup && (
+        <Dialog title={t.creditTitle} body={t.creditBody} wawa={<Wawa mood="stressed" size={56} />}
+          actions={<button className="btn btn-primary" onClick={() => setCreditPopup(false)}>OK</button>} />
       )}
       {askFolder && (
         <Dialog title={t.askFolderTitle} body={fill(t.askFolderBody, { n: staged.length })} wawa={<Wawa mood="confused" size={56} />}

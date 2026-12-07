@@ -3,6 +3,8 @@ import { FOLDERS, MONEY_FIELDS, isApproved, COUNTED } from './format';
 import { ocrFile } from './ocr';
 import { parseReceipt, splitReceipts, vendorKey } from './parse';
 import { listDrafts, putDraft, updateDraft, removeDraft, isDraftId, putFile, getFile } from './drafts';
+import { readImagesWithAi } from './ai';
+import { pagesForAi } from './pageImages';
 
 const ALLOWED = { 'image/jpeg': 'jpg', 'image/png': 'png', 'application/pdf': 'pdf' };
 export const EDIT_FIELDS = ['receipt_date', 'merchant', 'invoice_no', 'category', 'description', 'subtotal', 'tax', 'discount', 'total', 'payment_method', 'project', 'notes'];
@@ -47,9 +49,66 @@ export function vendorHistory(receipts) {
 
 const pagesLabel = (p) => (p.length > 1 ? p[0] + '-' + p[p.length - 1] : String(p[0]));
 
-// Read a PDF/photo on this device and keep each receipt in it as a LOCAL draft.
+// Mireld AI reading (primary, only when the user allowed it on the Upload screen). Returns { result } when the
+// receipts were saved as local drafts, or { code } when AI could not be used and the device should read the file.
+async function readWithAi(file, kind, rotation, folder, categoryNames, hash, onProgress) {
+  onProgress?.({ phase: 'ai-prepare' });
+  const pre = await pagesForAi(file, kind, rotation);
+  if (pre.error) return { code: pre.error };
+  onProgress?.({ phase: 'ai-send' });
+  const r = await readImagesWithAi(pre.pages);
+  if (!r.ok) return { code: r.code };
+  if (!r.receipts.length) return { code: 'AI_NO_RECEIPT' };
+
+  // The original file stays on this device (IndexedDB) for "Read again", same as the device path.
+  let hasFile = false;
+  try { await putFile(hash, file); hasFile = true; } catch { hasFile = false; }
+
+  const now = new Date().toISOString();
+  const allPages = pre.pages.map((_, i) => i + 1);
+  const saved = [];
+  r.receipts.forEach((rc, idx) => {
+    const s = rc.suggestion || {};
+    const uncertain = Array.isArray(rc.uncertain_fields) ? rc.uncertain_fields : [];
+    const pages = Array.isArray(rc.pages) && rc.pages.length ? rc.pages : allPages;
+    const val = (k) => (s[k] === undefined || s[k] === null || s[k] === '' ? null : s[k]);
+    const values = {
+      receipt_date: val('receipt_date'), merchant: val('merchant'), invoice_no: val('invoice_no'), description: val('description'),
+      subtotal: null, tax: null, discount: null, total: val('total'), payment_method: val('payment_method'),
+    };
+    const category = val('category');
+    const sources = {};
+    ['receipt_date', 'merchant', 'invoice_no', 'description', 'total', 'payment_method'].forEach((k) => { sources[k] = values[k] === null ? 'missing' : 'inferred'; });
+    sources.subtotal = 'missing'; sources.tax = 'missing'; sources.discount = 'missing';
+    sources.category = 'inferred'; sources.project = 'missing'; sources.notes = 'missing';
+    const reason = uncertain.length ? 'check' : 'confirm';
+    const draft = {
+      id: newDraftId(), local: true, folder, status: 'review', review_reason: reason, ...values, category,
+      receipt_no: null, currency: 'MYR', project: null, notes: null,
+      category_confidence: category ? 'high' : 'low', category_reason: category ? 'mireld' : 'not suggested',
+      items: [], amount_candidates: [],
+      field_sources: sources, original_values: { ...values, category }, printed_values: values, conflicts: [], handwritten_values: null, has_handwriting: false,
+      confidence: uncertain.length ? 'low' : 'medium',
+      source_name: file.name || 'Camera.jpg', source_hash: hash, source_pages: pagesLabel(pages), source_segment: idx + 1,
+      file_mime: kind.type, file_size: file.size, fileKey: hash, hasFile, duplicate_of: null, error_message: null,
+      extraction: { engine: 'mireld', mode: 'image', uncertain_fields: uncertain, page_count: pre.pages.length, pages, text: '' },
+      created_at: now, updated_at: now,
+    };
+    putDraft(draft);
+    saved.push({ id: draft.id, receipt_no: null, reason });
+  });
+  return {
+    result: {
+      outcome: 'review', engine: 'mireld', pageCount: pre.pages.length, truncated: false, pagesRead: pre.pages.length,
+      failedPages: [], blankPages: [], saved, skipped: 0,
+    },
+  };
+}
+
+// Read a PDF/photo and keep each receipt in it as a LOCAL draft.
+// With aiImages on, Mireld reads the page images first. Otherwise, or if Mireld cannot be used, the file is read on this device (Tesseract.js).
 // Nothing is written to Supabase here. The original file is kept on this device (IndexedDB) until confirm or discard.
-export async function processFile(file, folder, limitMb, categoryNames, history, { rotation = null, onlyPages = null, force = false, onProgress } = {}) {
+export async function processFile(file, folder, limitMb, categoryNames, history, { rotation = null, onlyPages = null, force = false, aiImages = false, onProgress } = {}) {
   if (!FOLDERS.includes(folder)) throw new Error('FOLDER_REQUIRED');
   const kind = fileKind(file);
   if (!kind) return { outcome: 'bad' };
@@ -60,6 +119,12 @@ export async function processFile(file, folder, limitMb, categoryNames, history,
     if (local) return { outcome: 'dup', existing: { id: local.id, receipt_no: 'Draft' } };
     const existing = await findBySource(hash);
     if (existing) return { outcome: 'dup', existing: { id: existing.id, receipt_no: existing.receipt_no, deleted: !!existing.deleted_at } };
+  }
+  let aiFallback = null;
+  if (aiImages && !onlyPages) {
+    const ai = await readWithAi(file, kind, rotation, folder, categoryNames, hash, onProgress).catch((e) => ({ code: 'RENDER_FAILED', detail: e }));
+    if (ai.result) return ai.result;
+    aiFallback = ai.code;
   }
   let ocr;
   try { ocr = await ocrFile(file, kind.type, { rotation, onlyPages, onProgress }); }
@@ -97,7 +162,7 @@ export async function processFile(file, folder, limitMb, categoryNames, history,
     putDraft(draft);
     saved.push({ id: draft.id, receipt_no: null, reason });
   }
-  return { outcome: saved.length ? 'review' : (failedPages.length ? 'failed' : 'empty'), pageCount: ocr.pageCount, truncated: ocr.truncated, pagesRead: ocr.pages.length, failedPages, blankPages, saved, skipped: 0 };
+  return { outcome: saved.length ? 'review' : (failedPages.length ? 'failed' : 'empty'), engine: 'tesseract', aiFallback, pageCount: ocr.pageCount, truncated: ocr.truncated, pagesRead: ocr.pages.length, failedPages, blankPages, saved, skipped: 0 };
 }
 
 // Read again (OCR) a local draft from its stored file. Only the device is updated. Supabase is not touched.

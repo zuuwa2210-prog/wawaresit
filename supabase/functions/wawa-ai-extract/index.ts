@@ -1,23 +1,23 @@
-// wawa-ai-extract: single-file build for the Supabase dashboard editor (no local imports).
-// Generated from core.ts + index.ts (rev4). Paste this whole file as index.ts.
+// wawa-ai-extract v2.1 (Mireld primary reader). Single file for the Supabase dashboard editor.
+//
+// Two request modes:
+//   { images: [{ mime: 'image/jpeg' | 'image/png', data: '<base64>' }, ...] }  -> image mode (primary)
+//   { ocr_text: '...' }                                                       -> text mode (Suggest with AI button)
+//
+// Contract: the function never stores images or text. It writes nothing to wawa_receipts. It returns SUGGESTIONS;
+// the user reviews and confirms in the app. The Mireld key stays in Supabase Secrets.
+//
+// Secrets (supabase secrets set, never in code or GitHub):
+//   MIRELD_API_KEY   required
+//   ALLOWED_ORIGIN   recommended: the PWA origin, e.g. https://your-site.netlify.app
+// Provided automatically: SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY.
 import { createClient } from 'npm:@supabase/supabase-js@2';
-
-// wawa-ai-extract: core logic (rev4 draft, NOT deployed).
-//
-// This file has NO Deno or npm imports, so it can be unit-tested under Node. All external
-// effects (Supabase auth, the two RPCs, the Mireld HTTP call) are injected through `Deps`.
-// index.ts wires the real Supabase and Mireld adapters.
-//
-// Contract: the browser sends OCR text only. The function never receives or forwards
-// receipt images or PDFs. It returns a SUGGESTION. It writes nothing to wawa_receipts;
-// the user edits and confirms in the app as usual.
 
 // ------------------------------------------------------------------------------------------
 // Constants (must match the rev3 SQL and the PWA)
 // ------------------------------------------------------------------------------------------
 
-// The five payment options kept for the PWA (confirmed by the owner, 6 Dec 2026). The SQL stores
-// payment_method as free text, so these exact strings must match what the PWA writes.
+// The five payment options kept for the PWA. The SQL stores payment_method as free text.
 export const APP_PAYMENT_METHODS = ['Cash', 'Bank Transfer', 'Card', 'E-Wallet', 'Unknown'];
 
 // From the PWA: src/lib/format.js CATEGORIES and rev3 SQL section 2 (16 approved categories).
@@ -55,13 +55,17 @@ const SPEC_TO_APP: Record<string, FieldName> = {
   payment_method: 'payment_method',
 };
 
-export const MIN_TEXT_CHARS = 20;      // below this, there is nothing worth paying to read
-export const MAX_TEXT_CHARS = 20000;   // the PWA stores at most 20,000 chars of OCR text
-export const MAX_BODY_CHARS = 40000;   // raw request body cap
+export const MIN_TEXT_CHARS = 20;          // below this, there is nothing worth paying to read
+export const MAX_TEXT_CHARS = 20000;       // the PWA stores at most 20,000 chars of OCR text
+export const MAX_BODY_CHARS = 40000;       // raw body cap for text mode
+export const MAX_IMAGES = 6;               // pages per image request
+export const MAX_IMAGE_CHARS = 1000000;    // base64 characters per page image (about 750 KB)
+export const MAX_IMAGE_BODY_CHARS = 6200000; // raw body cap for image mode
+export const MAX_RECEIPTS = 10;            // receipts accepted from one reply
 export const DEFAULT_TIMEOUT_MS = 30000;
+export const IMAGE_TIMEOUT_MS = 90000;
 
-// Estimate only: Mireld credits per token multiplier from the portal (6 Dec 2026). Used only
-// when Mireld returns token counts. Labelled "estimated" everywhere.
+// Estimate only: Mireld credits per token multiplier. Used only when Mireld returns token counts.
 export const CREDIT_RATE: Record<string, number> = {
   'mercury-3': 0.2,
   'solar-mini-4.5': 0.2,
@@ -71,9 +75,7 @@ export const CREDIT_RATE: Record<string, number> = {
   'gemini-3.8-flash': 0.2,
 };
 
-export const SYSTEM_PROMPT = `You extract Malaysian receipt data from OCR text. The OCR text may contain reading errors.
-Reply with ONE JSON object and nothing else. Use exactly these keys:
-date, invoice_number, category, account_code, supplier, description, amount, payment_method, uncertain_fields
+const RULES = `Use exactly these keys: date, invoice_number, category, account_code, supplier, description, amount, payment_method, uncertain_fields
 Rules:
 - date: YYYY-MM-DD. Malaysian receipts write day first (DD/MM/YY or DD/MM/YYYY). "" if not shown.
 - invoice_number: copy the receipt, invoice or transaction number exactly as printed. Never a card number, approval code or phone number. "" if not shown.
@@ -81,11 +83,21 @@ Rules:
   PURCHASE OF MATERIALS, TOOLS & HARDWARE; SALARIES & WAGES; WATER & ELECTRICITY; TEL, FAX, H/P AND INTERNET; TOLL & PARKING; PETROL; UPKEEP OF MOTOR VEHICLE; OFFICE EXPENSES; STAFF MEAL; ROAD TAX & INSURANCE; CRANE/SKYLIFT RENTAL; ACCOUNTING & TAX FEE; SUMMON & COMPOUND; ADVERTISEMENT; TRAVELLING & ACCOMODATION; TRANSPORTATION
 - account_code: the code for the category you chose (for example 9020/0006 for PETROL), or "".
 - supplier: shop, company or recipient name as printed. "" if not shown.
-- description: short plain description of what was bought, based only on the text. "" if unclear.
+- description: short plain description of what was bought, based only on what is written. "" if unclear.
 - amount: a number with no currency text: the FINAL total actually paid. Not subtotal, tax, cash tendered, change or card balance. null if unclear.
 - payment_method: one of Cash, Bank Transfer, Card, E-Wallet, Unknown. Use Bank Transfer for DuitNow, FPX or online transfer. Use Card for debit or credit card. Use E-Wallet for TNG, GrabPay, Boost or ShopeePay. Use Unknown if the method is not printed.
 - uncertain_fields: array of key names you are not sure about, including every key you left empty or null.
-Never invent information that is not in the text.`;
+Never invent information that is not in the text or the image.`;
+
+export const SYSTEM_PROMPT = `You extract Malaysian receipt data from OCR text. The OCR text may contain reading errors.
+Reply with ONE JSON object and nothing else.
+${RULES}`;
+
+export const IMAGE_SYSTEM_PROMPT = `You read Malaysian receipts and invoices from page images. The pages are given in order (page 1 first).
+One page can hold one receipt, and one file can hold several receipts. Find each distinct receipt.
+Reply with ONE JSON object and nothing else: {"receipts": [ ... ]}, with one object per receipt. Each object uses these keys too:
+pages: the 1-based page numbers that receipt is on, as an array of numbers.
+${RULES}`;
 
 // ------------------------------------------------------------------------------------------
 // Types
@@ -127,7 +139,10 @@ export interface FinishArgs {
   duration_ms: number;
 }
 
-export interface ChatMessage { role: 'system' | 'user'; content: string }
+export type ContentPart = { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } };
+export interface ChatMessage { role: 'system' | 'user'; content: string | ContentPart[] }
+
+export interface ImageIn { mime: 'image/jpeg' | 'image/png'; data: string }
 
 export interface MirelReply { status: number; body: string; retryAfter: string | null }
 
@@ -151,13 +166,13 @@ export interface Deps {
 // ------------------------------------------------------------------------------------------
 
 export async function sha256Hex(text: string): Promise<string> {
-  // Hash of the exact UTF-8 text, the same value as wawa_receipt_text.text_hash in SQL.
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
 const compact = (s: string) => s.toLowerCase().replace(/\s+/g, '');
+const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 
 function str(v: unknown, max: number): string | null {
   if (typeof v !== 'string') return null;
@@ -186,39 +201,76 @@ function errorResponse(status: number, code: string, message: string, origin: st
 // Input validation
 // ------------------------------------------------------------------------------------------
 
-export function validateInput(body: unknown): { ok: true; text: string } | { ok: false; status: number; code: string; message: string } {
-  if (!body || typeof body !== 'object' || Array.isArray(body)) {
-    return { ok: false, status: 400, code: 'BAD_REQUEST', message: 'Send a JSON object with ocr_text.' };
-  }
-  const text = (body as Record<string, unknown>).ocr_text;
-  if (typeof text !== 'string') {
-    return { ok: false, status: 400, code: 'BAD_REQUEST', message: 'ocr_text must be a string.' };
-  }
-  if (text.trim().length < MIN_TEXT_CHARS) {
-    return { ok: false, status: 400, code: 'TEXT_TOO_SHORT', message: 'OCR text is too short to process.' };
-  }
-  if (text.length > MAX_TEXT_CHARS) {
-    return { ok: false, status: 413, code: 'TEXT_TOO_LONG', message: `OCR text is longer than ${MAX_TEXT_CHARS} characters.` };
-  }
+type Bad = { ok: false; status: number; code: string; message: string };
+
+export function validateInput(body: unknown): { ok: true; text: string } | Bad {
+  if (!isObj(body)) return { ok: false, status: 400, code: 'BAD_REQUEST', message: 'Send a JSON object with ocr_text.' };
+  const text = body.ocr_text;
+  if (typeof text !== 'string') return { ok: false, status: 400, code: 'BAD_REQUEST', message: 'ocr_text must be a string.' };
+  if (text.trim().length < MIN_TEXT_CHARS) return { ok: false, status: 400, code: 'TEXT_TOO_SHORT', message: 'OCR text is too short to process.' };
+  if (text.length > MAX_TEXT_CHARS) return { ok: false, status: 413, code: 'TEXT_TOO_LONG', message: `OCR text is longer than ${MAX_TEXT_CHARS} characters.` };
   return { ok: true, text };
+}
+
+// Checks each page image: type, size, base64 shape, and that the bytes really are that image type.
+export function validateImages(body: unknown): { ok: true; images: ImageIn[] } | Bad {
+  if (!isObj(body) || !Array.isArray(body.images) || body.images.length < 1) {
+    return { ok: false, status: 400, code: 'BAD_REQUEST', message: 'images must be a list with at least one page.' };
+  }
+  if (body.images.length > MAX_IMAGES) {
+    return { ok: false, status: 413, code: 'TOO_MANY_PAGES', message: `AI reads at most ${MAX_IMAGES} pages at once.` };
+  }
+  const images: ImageIn[] = [];
+  for (const im of body.images) {
+    if (!isObj(im)) return { ok: false, status: 400, code: 'BAD_REQUEST', message: 'Each image must be an object.' };
+    const mime = im.mime;
+    const data = im.data;
+    if (mime !== 'image/jpeg' && mime !== 'image/png') {
+      return { ok: false, status: 415, code: 'UNSUPPORTED_TYPE', message: 'Only JPEG and PNG pages can be read by AI.' };
+    }
+    if (typeof data !== 'string' || data.length === 0) return { ok: false, status: 400, code: 'BAD_REQUEST', message: 'Image data is missing.' };
+    if (data.length > MAX_IMAGE_CHARS) return { ok: false, status: 413, code: 'IMAGE_TOO_LARGE', message: 'One page image is too large.' };
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return { ok: false, status: 400, code: 'BAD_REQUEST', message: 'Image data must be base64.' };
+    let head = '';
+    try { head = atob(data.slice(0, 12)); } catch { head = ''; }
+    const isJpeg = head.startsWith('\xFF\xD8\xFF');
+    const isPng = head.startsWith('\x89PNG');
+    if ((mime === 'image/jpeg' && !isJpeg) || (mime === 'image/png' && !isPng)) {
+      return { ok: false, status: 415, code: 'UNSUPPORTED_TYPE', message: 'Image data does not match its type.' };
+    }
+    images.push({ mime, data });
+  }
+  return { ok: true, images };
 }
 
 // Pull the JSON object out of the model reply. Accepts code fences or prose around the object.
 export function parseModelJson(content: string): Record<string, unknown> | null {
-  let t = content.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+  const t = content.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
   const s = t.indexOf('{');
   const e = t.lastIndexOf('}');
   if (s < 0 || e <= s) return null;
   try {
     const v = JSON.parse(t.slice(s, e + 1));
-    return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+    return isObj(v) ? v : null;
   } catch {
     return null;
   }
 }
 
+// Image mode: one object per receipt. Accepts {"receipts":[...]} or a single receipt object.
+export function receiptsFromModel(obj: Record<string, unknown>, pageCount: number): Array<Record<string, unknown> & { pages: number[] }> {
+  const list = Array.isArray(obj.receipts) ? obj.receipts : [obj];
+  return list.filter(isObj).slice(0, MAX_RECEIPTS).map((r) => {
+    const pages = Array.isArray(r.pages)
+      ? [...new Set(r.pages.map(Number).filter((n) => Number.isInteger(n) && n >= 1 && n <= pageCount))].sort((a, b) => a - b)
+      : [];
+    return { ...r, pages };
+  });
+}
+
 // ------------------------------------------------------------------------------------------
-// Field normalisation and grounding (never invent: each value must be supported by the OCR text)
+// Field normalisation. Text mode grounds every value against the OCR text. Image mode has no
+// text to ground against, so values are only format-checked and the user must check them on the image.
 // ------------------------------------------------------------------------------------------
 
 export function parseDate(raw: string | null): string | null {
@@ -238,7 +290,6 @@ export function parseDate(raw: string | null): string | null {
 
 function groundedDate(iso: string, ocr: string): boolean {
   const [y, m, d] = iso.split('-').map(Number);
-  // Day and month may be zero-padded in the text (04 or 4). Year may be 4 digits or 2.
   const has = (n: number) => new RegExp(`(^|\\D)0?${n}(\\D|$)`).test(ocr);
   return has(d) && has(m) && (has(y) || has(y % 100));
 }
@@ -247,8 +298,8 @@ function groundedAmount(n: number, ocr: string): boolean {
   const fixed = n.toFixed(2);
   const forms = new Set<string>([fixed, fixed.replace('.', ',')]);
   const [whole, frac] = fixed.split('.');
-  forms.add(whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '.' + frac);   // 1,234.50
-  forms.add(whole.replace(/\B(?=(\d{3})+(?!\d))/g, '.') + ',' + frac);   // 1.234,50
+  forms.add(whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '.' + frac);
+  forms.add(whole.replace(/\B(?=(\d{3})+(?!\d))/g, '.') + ',' + frac);
   if (Number.isInteger(n)) forms.add(String(n));
   for (const f of forms) {
     const esc = f.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -279,7 +330,6 @@ function resolveCategory(v: unknown): { name: string; code: string } | null {
   return hit ? { name: hit.name, code: hit.code } : null;
 }
 
-// Synonyms the model may return despite the prompt. Mapped to the app list only when unambiguous.
 const PAYMENT_SYNONYMS: Array<[RegExp, string]> = [
   [/duitnow|online\s*transfer|fpx|bank|transfer/i, 'Bank Transfer'],
   [/credit\s*card|debit\s*card|visa|master\s*card|mastercard|card/i, 'Card'],
@@ -297,7 +347,8 @@ function resolvePayment(v: unknown): string | null {
 
 export interface Normalized { suggestion: Suggestion; uncertain: FieldName[] }
 
-export function normalizeModelObject(raw: Record<string, unknown>, ocr: string): Normalized {
+// ground = true: text mode, every value must appear in `ocr`. ground = false: image mode, format checks only.
+export function normalizeModelObject(raw: Record<string, unknown>, ocr: string, ground = true): Normalized {
   const uncertain = new Set<FieldName>();
   const flagged = Array.isArray(raw.uncertain_fields) ? raw.uncertain_fields : [];
   for (const u of flagged) {
@@ -306,23 +357,20 @@ export function normalizeModelObject(raw: Record<string, unknown>, ocr: string):
     else if (SPEC_TO_APP[k]) uncertain.add(SPEC_TO_APP[k]);
   }
 
-  // Date: accept YYYY-MM-DD or day-first Malaysian format; must be a real date and appear in the text.
   let receipt_date = parseDate(str(raw.date, 20));
-  if (receipt_date && !groundedDate(receipt_date, ocr)) receipt_date = null;
+  if (receipt_date && ground && !groundedDate(receipt_date, ocr)) receipt_date = null;
 
-  // Invoice number: must appear in the OCR text; card-like digit strings are rejected.
   let invoice_no = str(raw.invoice_number, 100);
   if (invoice_no) {
     const digitsOnly = invoice_no.replace(/[\s-]/g, '');
-    if (/^\d{12,19}$/.test(digitsOnly) || compact(invoice_no).length < 3 || !compact(ocr).includes(compact(invoice_no))) invoice_no = null;
+    const notCard = !/^\d{12,19}$/.test(digitsOnly);
+    if (!notCard || compact(invoice_no).length < 3 || (ground && !compact(ocr).includes(compact(invoice_no)))) invoice_no = null;
   }
 
-  // Category: name (or code) from the approved list only. account_code is derived here, not trusted.
   const cat = resolveCategory(raw.category);
 
-  // Supplier: at least one word of 3+ letters/digits must appear in the OCR text.
   let merchant = str(raw.supplier, 300);
-  if (merchant) {
+  if (merchant && ground) {
     const ocrN = norm(ocr);
     const words = merchant.split(/\s+/).map(norm).filter((w) => w.length >= 3);
     if (!words.some((w) => ocrN.includes(w))) merchant = null;
@@ -330,11 +378,9 @@ export function normalizeModelObject(raw: Record<string, unknown>, ocr: string):
 
   const description = str(raw.description, 2000);
 
-  // Amount: must be a plain number that appears in the OCR text.
   let total = parseAmount(raw.amount);
-  if (total !== null && !groundedAmount(total, ocr)) total = null;
+  if (total !== null && ground && !groundedAmount(total, ocr)) total = null;
 
-  // "Unknown" is a valid answer, but it is still shown for review so the user can confirm it.
   const payment_method = resolvePayment(raw.payment_method);
   if (payment_method === 'Unknown') uncertain.add('payment_method');
 
@@ -349,7 +395,6 @@ export function normalizeModelObject(raw: Record<string, unknown>, ocr: string):
     payment_method,
   };
 
-  // Every empty value is listed for manual review. A value the model flagged is kept but still flagged.
   const values: Record<FieldName, unknown> = {
     receipt_date, invoice_no, category: cat ? cat.name : null, merchant, description, total, payment_method,
   };
@@ -362,6 +407,30 @@ export function estimateCredits(model: string, input: number | null, output: num
   const rate = CREDIT_RATE[model];
   if (rate === undefined || typeof input !== 'number' || typeof output !== 'number') return null;
   return Math.ceil(input * rate) + Math.ceil(output * rate);
+}
+
+export function isCreditError(status: number, body: string): boolean {
+  if (status === 402) return true;
+  return (status === 403 || status === 429) && /credit|quota|balance|insufficient|billing|payment required/i.test(body || '');
+}
+
+export function buildTextMessages(text: string): ChatMessage[] {
+  return [
+    { role: 'system', content: SYSTEM_PROMPT },
+    { role: 'user', content: `OCR TEXT:\n${text}` },
+  ];
+}
+
+// Image mode. Each page is sent as an image_url part with a base64 data URL.
+export function buildImageMessages(images: ImageIn[]): ChatMessage[] {
+  const parts: ContentPart[] = [
+    { type: 'text', text: `Read the receipt(s) on these ${images.length} page image(s). Page 1 is first.` },
+    ...images.map((im) => ({ type: 'image_url' as const, image_url: { url: `data:${im.mime};base64,${im.data}` } })),
+  ];
+  return [
+    { role: 'system', content: IMAGE_SYSTEM_PROMPT },
+    { role: 'user', content: parts },
+  ];
 }
 
 // ------------------------------------------------------------------------------------------
@@ -388,19 +457,31 @@ export async function handle(req: Request, deps: Deps): Promise<Response> {
   if (!ctx) return errorResponse(401, 'UNAUTHORIZED', 'Sign in again.', origin);
   if (!ctx.isMember) return errorResponse(403, 'FORBIDDEN', 'This account is not a Wawa member.', origin);
 
-  // 2. Parse and validate the body (OCR text only).
+  // 2. Parse and validate the body. The mode is decided by which key is present.
   const raw = await req.text();
-  if (raw.length > MAX_BODY_CHARS) return errorResponse(413, 'BODY_TOO_LARGE', 'Request is too large.', origin);
+  if (raw.length > MAX_IMAGE_BODY_CHARS) return errorResponse(413, 'BODY_TOO_LARGE', 'Request is too large.', origin);
   let body: unknown;
   try { body = JSON.parse(raw); } catch { return errorResponse(400, 'BAD_REQUEST', 'Body is not valid JSON.', origin); }
-  const v = validateInput(body);
-  if (!v.ok) return errorResponse(v.status, v.code, v.message, origin);
+
+  const imageMode = isObj(body) && 'images' in body;
+  let text = '';
+  let images: ImageIn[] = [];
+  if (imageMode) {
+    const v = validateImages(body);
+    if (!v.ok) return errorResponse(v.status, v.code, v.message, origin);
+    images = v.images;
+  } else {
+    if (raw.length > MAX_BODY_CHARS) return errorResponse(413, 'BODY_TOO_LARGE', 'Request is too large.', origin);
+    const v = validateInput(body);
+    if (!v.ok) return errorResponse(v.status, v.code, v.message, origin);
+    text = v.text;
+  }
 
   // 3. Key must be configured before a daily slot is reserved, so a config error never costs a slot.
   if (!deps.mireldConfigured) return errorResponse(503, 'AI_NOT_CONFIGURED', 'AI is not configured on the server.', origin);
 
-  // 4. Atomic reservation through wawa_ai_begin (daily limit, duplicate text, on/off switch).
-  const hash = await sha256Hex(v.text);
+  // 4. Atomic reservation through wawa_ai_begin (daily limit, duplicate content, on/off switch).
+  const hash = await sha256Hex(imageMode ? images.map((i) => i.data).join('|') : text);
   let begin: BeginResult;
   try { begin = await deps.begin(ctx.userId, hash); }
   catch (e) {
@@ -411,13 +492,12 @@ export async function handle(req: Request, deps: Deps): Promise<Response> {
   if (!begin.allowed) {
     if (begin.reason === 'disabled') return errorResponse(403, 'AI_DISABLED', 'AI is switched off. Enter the details manually.', origin);
     if (begin.reason === 'limit') return errorResponse(429, 'DAILY_LIMIT_REACHED', 'Today’s AI limit has been reached. Enter the details manually.', origin);
-    if (begin.reason === 'duplicate') return errorResponse(409, 'DUPLICATE_TEXT', 'This text was already processed today.', origin);
+    if (begin.reason === 'duplicate') return errorResponse(409, 'DUPLICATE_TEXT', 'This content was already processed today.', origin);
     return errorResponse(500, 'INTERNAL', 'AI request was not allowed.', origin);
   }
   const usageId = begin.usage_id as number;
   const model = begin.model || 'mercury-3';
 
-  // Every reserved request is finished exactly once below. Error details are codes only, never text.
   const started = Date.now();
   const finishSafe = async (a: Omit<FinishArgs, 'usage_id' | 'duration_ms'>) => {
     try { await deps.finish({ usage_id: usageId, duration_ms: Date.now() - started, ...a }); }
@@ -425,13 +505,10 @@ export async function handle(req: Request, deps: Deps): Promise<Response> {
   };
   const none = { input_tokens: null, output_tokens: null, total_tokens: null, credits_reported: null, credits_estimated: null };
 
-  // 5. One call to Mireld. No retries. Official endpoint, Bearer auth, body {model, messages}.
-  const messages: ChatMessage[] = [
-    { role: 'system', content: SYSTEM_PROMPT },
-    { role: 'user', content: `OCR TEXT:\n${v.text}` },
-  ];
+  // 5. One call to Mireld. No retries.
+  const messages = imageMode ? buildImageMessages(images) : buildTextMessages(text);
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), deps.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const timer = setTimeout(() => ctrl.abort(), deps.timeoutMs ?? (imageMode ? IMAGE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS));
   let reply: MirelReply;
   try {
     reply = await deps.callMireld(model, messages, ctrl.signal);
@@ -445,6 +522,12 @@ export async function handle(req: Request, deps: Deps): Promise<Response> {
     return errorResponse(502, 'MIRELD_UNAVAILABLE', 'AI is unavailable. Enter the details manually.', origin);
   }
   clearTimeout(timer);
+
+  // Credits used up or not enough. Mireld's exact signal is not verified; 402, or a 403/429 whose text mentions credit, is treated as this.
+  if (isCreditError(reply.status, reply.body)) {
+    await finishSafe({ outcome: 'error', http_status: reply.status, error_code: 'MIRELD_CREDITS_EXHAUSTED', ...none });
+    return errorResponse(402, 'CREDITS_EXHAUSTED', 'Mireld AI credit has run out or is not enough. Enter the details manually, or ask the admin to top up the Mireld credit.', origin);
+  }
 
   if (reply.status === 429) {
     await finishSafe({ outcome: 'error', http_status: 429, error_code: 'MIRELD_RATE_LIMIT', ...none });
@@ -465,6 +548,7 @@ export async function handle(req: Request, deps: Deps): Promise<Response> {
   const input = num(usage?.prompt_tokens), output = num(usage?.completion_tokens), total = num(usage?.total_tokens);
   const credits = estimateCredits(model, input, output);
   const tokens = { input_tokens: input, output_tokens: output, total_tokens: total, credits_reported: null, credits_estimated: credits };
+  const usageOut = { input_tokens: input, output_tokens: output, total_tokens: total, credits_estimated: credits, credits_note: 'estimate; reported credits not returned by Mireld' };
 
   const obj = typeof content === 'string' ? parseModelJson(content) : null;
   if (!obj) {
@@ -472,30 +556,30 @@ export async function handle(req: Request, deps: Deps): Promise<Response> {
     return errorResponse(422, 'AI_INVALID_RESPONSE', 'AI reply could not be read. Enter the details manually.', origin);
   }
 
-  // 7. Validate and ground every field against the OCR text.
-  const { suggestion, uncertain } = normalizeModelObject(obj, v.text);
-  await finishSafe({ outcome: 'ok', http_status: reply.status, error_code: null, ...tokens });
+  // 7a. Image mode: one entry per receipt. Empty receipts are dropped.
+  if (imageMode) {
+    const receipts = receiptsFromModel(obj, images.length)
+      .map((r) => {
+        const { suggestion, uncertain } = normalizeModelObject(r, '', false);
+        return { pages: r.pages, suggestion, uncertain_fields: uncertain };
+      })
+      .filter((r) => Object.values(r.suggestion).some((v) => v !== null && v !== ''));
+    await finishSafe({ outcome: 'ok', http_status: reply.status, error_code: null, ...tokens });
+    return jsonResponse(200, {
+      ok: true, mode: 'image', model, receipts, usage: usageOut, remaining: begin.remaining ?? null,
+    }, origin);
+  }
 
+  // 7b. Text mode: one suggestion, grounded in the OCR text.
+  const { suggestion, uncertain } = normalizeModelObject(obj, text, true);
+  await finishSafe({ outcome: 'ok', http_status: reply.status, error_code: null, ...tokens });
   return jsonResponse(200, {
-    ok: true,
-    model,
-    suggestion,
-    uncertain_fields: uncertain,
-    usage: { input_tokens: input, output_tokens: output, total_tokens: total, credits_estimated: credits, credits_note: 'estimate; reported credits not returned by Mireld' },
-    remaining: begin.remaining ?? null,
+    ok: true, mode: 'text', model, suggestion, uncertain_fields: uncertain, usage: usageOut, remaining: begin.remaining ?? null,
   }, origin);
 }
 
 // ---- Supabase and Mireld adapter ----
-// Supabase Edge Function: wawa-ai-extract (rev4 draft, NOT deployed).
-// Thin Deno adapter. All logic and checks are in ./core.ts (tested under Node).
-//
-// Secrets (set with `supabase secrets set`, never in code or GitHub):
-//   MIRELD_API_KEY      required. Mireld Bearer key.
-//   ALLOWED_ORIGIN      recommended: the PWA's origin, e.g. https://your-site.netlify.app
-// Provided automatically by Supabase: SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY.
-
-
+// Thin Deno adapter. All logic and checks are above. Only this part uses Deno and npm imports.
 
 const SB_URL = Deno.env.get('SUPABASE_URL')!;
 const ANON = Deno.env.get('SUPABASE_ANON_KEY')!;
@@ -505,14 +589,12 @@ const MIRELD_URL = 'https://api.mireld.my/v1/chat/completions';
 const ALLOWED_ORIGIN = Deno.env.get('ALLOWED_ORIGIN') || '*';
 
 // Service-role client: used ONLY to call wawa_ai_begin / wawa_ai_finish (EXECUTE granted in rev3).
-// Table access is not granted to service_role in rev3, so it cannot read or write receipts.
 const service = createClient(SB_URL, SERVICE, { auth: { persistSession: false, autoRefreshToken: false } });
 
 Deno.serve((req) => handle(req, {
   allowedOrigin: ALLOWED_ORIGIN,
   mireldConfigured: MIRELD_KEY.length > 0,
 
-  // The user's own token decides who they are. RLS applies to every table read.
   async userContext(authHeader: string) {
     const token = authHeader.replace(/^Bearer\s+/i, '');
     const user = createClient(SB_URL, ANON, {
@@ -550,7 +632,7 @@ Deno.serve((req) => handle(req, {
     if (error) throw new Error('RPC_FINISH');
   },
 
-  // Exactly one POST to Mireld with the verified body shape: {model, messages}. No retries.
+  // Exactly one POST to Mireld: Bearer auth, body {model, messages}. No retries.
   async callMireld(model: string, messages: ChatMessage[], signal: AbortSignal): Promise<MirelReply> {
     const res = await fetch(MIRELD_URL, {
       method: 'POST',

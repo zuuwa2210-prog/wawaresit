@@ -1,5 +1,5 @@
 const puppeteer = require(process.env.PUPPETEER_CORE || 'puppeteer-core');
-const BASE = process.env.WAWA_URL || BASE;
+const BASE = process.env.WAWA_URL || 'http://localhost:8766/index.html';
 const CAT = 'PURCHASE OF MATERIALS, TOOLS & HARDWARE';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

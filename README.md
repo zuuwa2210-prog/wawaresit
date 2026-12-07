@@ -1,6 +1,6 @@
-# Wawa Receipt Vault v2.0 (Mireld AI Edition)
+# Wawa Receipt Vault v2.1 (Mireld AI Edition)
 
-One project, one deploy to Netlify. It connects to the Supabase project **wawaresit** and uses the Edge Function **wawa-ai-extract** for Mireld suggestions.
+One project, one deploy to Netlify. It connects to the Supabase project **wawaresit**. **Mireld AI is the primary receipt reader** (through the Edge Function **wawa-ai-extract**). Tesseract.js on the device is the fallback when Mireld is off, out of credit, or fails.
 
 ## What is in this folder
 
@@ -8,10 +8,10 @@ One project, one deploy to Netlify. It connects to the Supabase project **waware
 |---|---|
 | `src/`, `public/`, `index.html`, `vite.config.js`, `package.json`, `netlify.toml` | The web app (PWA). Netlify builds this. |
 | `supabase/migrations/0001_wawa_v2_initial_rev3.sql` | Revision 3 schema. **Already applied to wawaresit. Do not run it again.** |
-| `supabase/functions/wawa-ai-extract/index.ts` | The Edge Function, one file. **Already deployed on wawaresit.** Kept here for reference and redeploys. |
+| `supabase/functions/wawa-ai-extract/index.ts` | The Edge Function, one file. v2.1 adds page-image reading. **The version on wawaresit is the v2.0 text-only one until you paste this file into the dashboard and deploy it (see below).** |
 | `supabase/ops/` | Check and maintenance scripts. `00`, `02`, `04`, `06` are read-only. `03` turns AI on. `05` changes function privileges. Run only with approval. |
 | `supabase/archive-v1/` | Old v1 migrations. Not used. Do not run. |
-| `tests/` | Tests. Not used by Netlify. |
+| `tests/` | Tests (unit, Edge Function logic, build check, browser). Not used by Netlify. |
 
 Not included on purpose: the destructive reset script from v1, the Mireld test scripts, and any real API key. The Mireld key lives only in Supabase.
 
@@ -49,12 +49,73 @@ Set these in Supabase for project **wawaresit** (Edge Functions > Secrets). Do n
 3. Copy your Netlify address. In Supabase, set `ALLOWED_ORIGIN` to that address (step above).
 4. Open the site, log in with a member account, and check **Home** and **Register** load.
 
-## Current state of the AI (important)
+## Sign-in troubleshooting
 
-- The function `wawa-ai-extract` is deployed, but **AI is OFF** in the database (`ai_enabled = false`, no daily limit set). Nothing calls Mireld and no credits are spent until you turn it on.
-- Turning AI on needs two decisions from you: the **daily limit** (number of requests) and a go-ahead to start paying for Mireld. Run `supabase/ops/03-ENABLE-AI-DO-NOT-RUN-until-approved.sql` only after that.
-- To stop AI at any time: `select public.wawa_set_setting('ai_enabled', 'false'::jsonb);`
-- AI only sees the **OCR text** of one receipt. It never receives the image or PDF. Its suggestion is shown for review; nothing is saved until the user confirms.
+**"Wawa cannot reach Supabase (...)" or "Load failed" after sign-in**
+
+The browser never reached the Supabase project. Check the host shown in the message:
+1. Netlify > Site configuration > Environment variables. `VITE_SUPABASE_URL` must be exactly `https://huuldzmljeeubvstzare.supabase.co` (project **wawaresit**, no trailing slash, no spaces). Other project names or typos will fail this way.
+2. Netlify builds the variables in at build time. After changing them, click **Trigger deploy > Clear cache and deploy site**.
+3. Hard-refresh the page (or open it in a private window) so the old service worker cache is not used.
+
+**"This account is not allowed to use Wawa yet"**
+
+Sign-in worked, but the account is not a member. Run this once in the Supabase SQL Editor for project **wawaresit** (replace the email and name; this is the approved manual step 2 of Rev3):
+
+    insert into public.wawa_members (user_id, display_name)
+    select id, 'Anis' from auth.users where email = 'your-email@example.com'
+    on conflict do nothing;
+
+Then sign out and sign in again.
+
+## Turning AI ON (manual steps, owner only)
+
+The code in this package is ready. The database and Supabase function are NOT changed by this package. Do these steps yourself, in this order:
+
+1. **Deploy the Edge Function** (Supabase dashboard > Edge Functions > `wawa-ai-extract` > edit). Replace the code with `supabase/functions/wawa-ai-extract/index.ts` from this folder and deploy. Secrets stay as they are. Do not paste the Mireld key in chat.
+2. **Set the daily limit to the highest value allowed.** Rev3 refuses all AI requests while no number is set, so AI cannot be ON without one. `100000` is the largest value the ops script allows, which is effectively no limit. In the Supabase SQL Editor (wawaresit):
+
+       select public.wawa_set_setting('ai_daily_limit', '100000'::jsonb);
+
+3. **Turn AI on** (run in a signed-in member session, as in `supabase/ops/03`):
+
+       select public.wawa_set_setting('ai_enabled', 'true'::jsonb);
+
+4. **Redeploy the website** on Netlify (the new Upload screen and credit pop-up are in the build).
+
+To turn AI OFF at any time: `select public.wawa_set_setting('ai_enabled', 'false'::jsonb);`
+
+What users see:
+- The Upload screen has an AI reading checkbox, on by default. Users can switch it off on their own device.
+- When Mireld credit has run out or is not enough, a pop-up tells the user. The file is then read on the device, and nothing is saved without confirmation.
+- Other AI problems (switched off, timeout, unreadable reply) show a short note on the job card and fall back to the device reader.
+
+Rules that still apply:
+- The Mireld key lives only in Supabase Secrets. It is never in the browser, Netlify or GitHub.
+- Images and PDFs are not stored in Supabase or in the Edge Function.
+- Only one record's OCR text is sent when a user taps Suggest with AI.
+
+## Mireld image reading (v2.1)
+
+How an upload works now:
+
+1. The file is read in the browser (JPG, JPEG, PNG, or PDF with up to **6 pages**). Each page becomes a JPEG, in memory only.
+2. The pages go to `wawa-ai-extract` with the user's session. The function checks the sign-in and membership, reserves one daily slot, and makes one call to Mireld.
+3. Mireld returns one entry per receipt it finds (a file can hold several). Each entry is shown as a **local draft** with the values filled in and every uncertain field flagged.
+4. The user checks each draft in **Needs Review** and confirms. Only then is a record saved to Supabase.
+
+If Mireld cannot be used (AI off, daily limit, timeout, error, more than 6 pages, pages too large), the file is read on the device with Tesseract.js, and the Upload card says why.
+
+**Deploying the v2.1 Edge Function (needs your approval, not done by this package):**
+1. Supabase dashboard > Edge Functions > `wawa-ai-extract` > edit. Replace the code with `supabase/functions/wawa-ai-extract/index.ts` from this folder, then deploy.
+2. Secrets stay the same (`MIRELD_API_KEY`, `ALLOWED_ORIGIN`). Do not paste the key in chat.
+3. AI stays OFF in the database until the approved steps in `supabase/ops/`.
+
+**Not verified yet (read this before relying on it):**
+- The **image format** for `mercury-3` is taken from the usual chat-completions pattern (`image_url` parts with a base64 JPEG data URL). I could not find Mireld's own documentation for image input, so this format has **not been tested against Mireld**. Make one test call with a single page only after approval, and check the reply. If Mireld rejects it, the function returns an error and the device reader takes over, so nothing is lost, but the AI result will not appear.
+- Credit use per page image is **not measured**. Image input can use far more credits than text. Watch the usage in the Mireld portal after the first uploads.
+- Mireld's **credit-exhausted signal is not verified**. The function treats HTTP 402, or a 403/429 whose text mentions credit, quota, balance or insufficient, as "credits exhausted". If Mireld signals it differently, the pop-up will not show; the error appears as a generic AI failure instead. Check the first real out-of-credit reply and adjust `isCreditError` in the function.
+- Mireld's token counts are used only if the reply includes them; the credit figure is an estimate.
 
 ## Before you turn AI on: privilege check
 
@@ -65,7 +126,7 @@ The AI RPCs `wawa_ai_begin` and `wawa_ai_finish` must be callable by `service_ro
 
 ## Data flow (summary)
 
-- Upload and OCR (Tesseract.js) run in the browser. Files stay on the device as drafts until the user confirms.
+- Upload: Mireld reads page images when allowed (default on). Otherwise, or on failure, Tesseract.js reads the file in the browser. Files stay on the device as drafts until the user confirms.
 - Confirmed records go to Supabase with status `confirmed`. OCR text goes to `wawa_receipt_text`.
 - Delete moves a record to **Recently Deleted**. Restore and permanent delete (needs the WR number) are in More > Recently Deleted.
 - Backup and restore use the Rev3 RPCs (`wawa_restore_*`). Add missing is the default. Overwrite needs the WR number, per record.
@@ -80,8 +141,10 @@ The AI RPCs `wawa_ai_begin` and `wawa_ai_finish` must be callable by `service_ro
 - **`xlsx`** is installed from the SheetJS CDN, as in v1.2.0.
 - **Mobile layout** has not been checked on a phone.
 - The duplicate `cat_uncertain` key in `src/i18n.js` is from v1 and was left unchanged. It only causes a build warning.
+- Mireld image input is **unverified** (see above). PDF rendering and the Upload screen were checked only with fakes, not in a live browser against Mireld.
 
 ## Local checks (optional, after `npm install`)
 
     npm run build
     node tests/unit/run.mjs
+    node --experimental-strip-types tests/edge/ai-extract.test.mjs

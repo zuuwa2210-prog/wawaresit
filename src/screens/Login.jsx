@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { supabase } from '../lib/supabase';
+import { supabase, supabaseHost, isNetworkError } from '../lib/supabase';
+import { fill } from '../lib/format';
 import Wawa from '../components/Wawa';
 import { Seg } from '../components/ui';
 
@@ -10,8 +11,12 @@ export default function Login({ t, lang, setLang }) {
   const [err, setErr] = useState('');
   const submit = async (e) => {
     e.preventDefault(); setBusy(true); setErr('');
-    const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
-    if (error) setErr(error.message);
+    try {
+      const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
+      if (error) setErr(isNetworkError(error) ? fill(t.netErr, { h: supabaseHost }) : error.message);
+    } catch (ex) {
+      setErr(isNetworkError(ex) ? fill(t.netErr, { h: supabaseHost }) : (ex?.message || String(ex)));
+    }
     setBusy(false);
   };
   return (

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
-import { supabase, configured } from './lib/supabase';
+import { supabase, configured, supabaseHost, isNetworkError } from './lib/supabase';
 import * as api from './lib/api';
 import { openDrafts, listDrafts, subscribe } from './lib/drafts';
 import { makeT } from './i18n';
@@ -22,6 +22,8 @@ export default function App() {
 
   const [session, setSession] = useState(undefined);
   const [member, setMember] = useState(null);
+  const [memberErr, setMemberErr] = useState(null);
+  const [memberTry, setMemberTry] = useState(0);
   const [receipts, setReceipts] = useState([]);
   const [deleted, setDeleted] = useState([]);   // Recently Deleted (soft-deleted register rows)
   const [categories, setCategories] = useState([]);
@@ -49,15 +51,19 @@ export default function App() {
 
   useEffect(() => {
     if (!session) { setMember(null); return; }
-    supabase.rpc('wawa_is_member').then(({ data }) => setMember(!!data));
-  }, [session]);
+    setMemberErr(null);
+    supabase.rpc('wawa_is_member').then(({ data, error }) => {
+      if (error) { setMemberErr(isNetworkError(error) ? fill(t.netErr, { h: supabaseHost }) : (error.message || String(error))); return; }
+      setMember(!!data);
+    });
+  }, [session, memberTry]);
 
   const refresh = useCallback(async () => {
     try {
       const [all, c, s] = await Promise.all([api.listAllReceipts(), api.listCategories(), api.getSettings()]);
       setReceipts(all.filter((x) => !x.deleted_at)); setDeleted(all.filter((x) => x.deleted_at));
       setCategories(c); setSettings(s); setLoadError(null);
-    } catch (e) { setLoadError(e.message || String(e)); }
+    } catch (e) { setLoadError(isNetworkError(e) ? fill(t.netErr, { h: supabaseHost }) : (e.message || String(e))); }
     setLoaded(true);
   }, []);
 
@@ -89,6 +95,8 @@ export default function App() {
   if (!configured) return <Centered><Wawa mood="confused" size={96} /><p style={{ maxWidth: 420 }}>{t.configMissing}</p></Centered>;
   if (session === undefined) return <Centered><Wawa mood="neutral" size={72} /><p>{t.loading}</p></Centered>;
   if (!session) return <Login t={t} lang={lang} setLang={setLang} />;
+  if (memberErr) return <Centered><Wawa mood="stressed" size={72} /><p style={{ maxWidth: 420 }}>{memberErr}</p>
+      <button className="btn btn-primary" onClick={() => setMemberTry((n) => n + 1)}>{t.retryLoad}</button></Centered>;
   if (member === null) return <Centered><Wawa mood="neutral" size={72} /><p>{t.loading}</p></Centered>;
   if (member === false) return (
     <Centered><Wawa mood="confused" size={96} /><p style={{ maxWidth: 420 }}>{t.notMember}</p>
