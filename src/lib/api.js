@@ -192,7 +192,11 @@ export async function retry(rec, categoryNames, opts = {}) {
 
 const sameText = (a, b) => String(a || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 export async function findPossibleDuplicate(m, prefs = {}) {
-  const rows = must(await supabase.from('wawa_receipts').select('id,receipt_no,merchant,receipt_date,total,invoice_no,status').neq('id', m.id || '00000000-0000-0000-0000-000000000000').in('status', ['confirmed', 'completed', 'verified', 'review']).is('deleted_at', null));
+  // A local draft id (d_...) is not a uuid: never send it to Supabase. Only exclude a real register row.
+  const selfId = m.id && !isDraftId(m.id) ? m.id : null;
+  let q = supabase.from('wawa_receipts').select('id,receipt_no,merchant,receipt_date,total,invoice_no,status');
+  if (selfId) q = q.neq('id', selfId);
+  const rows = must(await q.in('status', ['confirmed', 'completed', 'verified', 'review']).is('deleted_at', null));
   const mm = sameText(m.merchant);
   const merchantOk = (r) => { const rm = sameText(r.merchant); return !mm || !rm || mm.includes(rm) || rm.includes(mm); };
   if (prefs.inv !== false && m.invoice_no) {
